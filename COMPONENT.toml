@@ -1,8 +1,8 @@
 [component]
 name = "SigmaOS-dpkg"
-version = "0.1.0"
-maturity = "alpha"
+version = "0.2.0"
+maturity = "beta"
 tier = 3
 owner = "SigmaOS Team"
-purpose = "DPKG database, control file parsing, and package transaction execution"
-dependencies = []
+purpose = "DPKG database, control file parsing, .deb archive handling, and package transaction execution"
+dependencies = ["flate2", "tar", "xz2", "zstd"]

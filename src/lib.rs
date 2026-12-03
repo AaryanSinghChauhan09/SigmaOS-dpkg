@@ -7,8 +7,16 @@
 
 #![forbid(unsafe_code)]
 
-use std::fmt;
+pub mod control;
+pub mod db;
+pub mod deb;
+
+pub use control::{Control, DebianVersion, Dependency, Relation};
+pub use db::{DbError, InstallState, InstalledPackage, StatusDb};
+pub use deb::{read_control, DebArchive, DebError, DebMember};
+
 use std::collections::BTreeMap;
+use std::fmt;
 
 /// Errors for `PkgbuildError` operations. Fail-fast: invalid input is rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,15 +68,22 @@ pub struct Pkgbuild {
 
 impl Pkgbuild {
     /// Empty package definition.
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     /// Set package name; validated against pacman rules `[a-z0-9@._+-]`.
     pub fn name(mut self, v: impl Into<String>) -> Result<Self, PkgbuildError> {
         let v = v.into();
         let ok = !v.is_empty()
-            && v.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()
-                || matches!(c, '@' | '.' | '_' | '+' | '-'));
-        if !ok { return Err(PkgbuildError::BadName(v)); }
+            && v.chars().all(|c| {
+                c.is_ascii_lowercase()
+                    || c.is_ascii_digit()
+                    || matches!(c, '@' | '.' | '_' | '+' | '-')
+            });
+        if !ok {
+            return Err(PkgbuildError::BadName(v));
+        }
         self.name = v;
         Ok(self)
     }
@@ -76,14 +91,18 @@ impl Pkgbuild {
     /// Set upstream version; must not be empty or contain '-'.
     pub fn pkgver(mut self, v: impl Into<String>) -> Result<Self, PkgbuildError> {
         let v = v.into();
-        if v.is_empty() || v.contains('-') { return Err(PkgbuildError::EmptyField("pkgver".into())); }
+        if v.is_empty() || v.contains('-') {
+            return Err(PkgbuildError::EmptyField("pkgver".into()));
+        }
         self.pkgver = v;
         Ok(self)
     }
 
     /// Set package release; must be >= 1.
     pub fn pkgrel(mut self, v: u32) -> Result<Self, PkgbuildError> {
-        if v == 0 { return Err(PkgbuildError::BadPkgrel(v.to_string())); }
+        if v == 0 {
+            return Err(PkgbuildError::BadPkgrel(v.to_string()));
+        }
         self.pkgrel = v;
         Ok(self)
     }
@@ -91,8 +110,12 @@ impl Pkgbuild {
     /// Add a target architecture; must be in [`ARCHES`].
     pub fn arch(mut self, v: impl Into<String>) -> Result<Self, PkgbuildError> {
         let v = v.into();
-        if !ARCHES.contains(&v.as_str()) { return Err(PkgbuildError::BadArch(v)); }
-        if !self.arch.contains(&v) { self.arch.push(v); }
+        if !ARCHES.contains(&v.as_str()) {
+            return Err(PkgbuildError::BadArch(v));
+        }
+        if !self.arch.contains(&v) {
+            self.arch.push(v);
+        }
         Ok(self)
     }
 
@@ -109,9 +132,11 @@ impl Pkgbuild {
     }
 
     /// Add a `source = url` + `sha256sums` pair; rejects duplicate URLs.
-    pub fn source(mut self, url: impl Into<String>, sha256: impl Into<String>)
-        -> Result<Self, PkgbuildError>
-    {
+    pub fn source(
+        mut self,
+        url: impl Into<String>,
+        sha256: impl Into<String>,
+    ) -> Result<Self, PkgbuildError> {
         let url = url.into();
         if self.sources.iter().any(|(u, _)| u == &url) {
             return Err(PkgbuildError::DuplicateSource(url));
@@ -129,12 +154,20 @@ impl Pkgbuild {
     /// Validate all required fields are present.
     pub fn validate(&self) -> Result<(), PkgbuildError> {
         for (field, val) in [("name", &self.name), ("pkgver", &self.pkgver)] {
-            if val.is_empty() { return Err(PkgbuildError::EmptyField(field.into())); }
+            if val.is_empty() {
+                return Err(PkgbuildError::EmptyField(field.into()));
+            }
         }
-        if self.pkgrel == 0 { return Err(PkgbuildError::BadPkgrel(self.pkgrel.to_string())); }
-        if self.arch.is_empty() { return Err(PkgbuildError::EmptyField("arch".into())); }
+        if self.pkgrel == 0 {
+            return Err(PkgbuildError::BadPkgrel(self.pkgrel.to_string()));
+        }
+        if self.arch.is_empty() {
+            return Err(PkgbuildError::EmptyField("arch".into()));
+        }
         for a in &self.arch {
-            if !ARCHES.contains(&a.as_str()) { return Err(PkgbuildError::BadArch(a.clone())); }
+            if !ARCHES.contains(&a.as_str()) {
+                return Err(PkgbuildError::BadArch(a.clone()));
+            }
         }
         Ok(())
     }
@@ -143,22 +176,44 @@ impl Pkgbuild {
     pub fn render(&self) -> Result<String, PkgbuildError> {
         self.validate()?;
         let mut out = String::new();
-        out.push_str(&format!("# Maintainer: SigmaOS <sigmaos@localhost>\n"));
+        out.push_str("# Maintainer: SigmaOS <sigmaos@localhost>\n");
         out.push_str(&format!("pkgname={}\n", self.name));
         out.push_str(&format!("pkgver={}\n", self.pkgver));
         out.push_str(&format!("pkgrel={}\n", self.pkgrel));
         let arch = self.arch.join(" ");
         out.push_str(&format!("arch=({})\n", arch));
         if !self.depends.is_empty() {
-            out.push_str(&format!("depends=({})\n",
-                self.depends.iter().map(|d| format!("\"{}\"", d)).collect::<Vec<_>>().join(" ")));
+            out.push_str(&format!(
+                "depends=({})\n",
+                self.depends
+                    .iter()
+                    .map(|d| format!("\"{}\"", d))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
         }
         if !self.makedepends.is_empty() {
-            out.push_str(&format!("makedepends=({})\n",
-                self.makedepends.iter().map(|d| format!("\"{}\"", d)).collect::<Vec<_>>().join(" ")));
+            out.push_str(&format!(
+                "makedepends=({})\n",
+                self.makedepends
+                    .iter()
+                    .map(|d| format!("\"{}\"", d))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
         }
-        let urls = self.sources.iter().map(|(u, _)| format!("\"{}\"", u)).collect::<Vec<_>>().join(" ");
-        let sums = self.sources.iter().map(|(_, s)| format!("\"{}\"", s)).collect::<Vec<_>>().join(" ");
+        let urls = self
+            .sources
+            .iter()
+            .map(|(u, _)| format!("\"{}\"", u))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let sums = self
+            .sources
+            .iter()
+            .map(|(_, s)| format!("\"{}\"", s))
+            .collect::<Vec<_>>()
+            .join(" ");
         out.push_str(&format!("source=({})\n", urls));
         out.push_str(&format!("sha256sums=({})\n", sums));
         for (k, v) in &self.env {
@@ -196,42 +251,54 @@ mod tests {
 
     #[test]
     fn bad_name_fails() {
-        assert!(matches!(Pkgbuild::new().name("Bad Name!"), Err(PkgbuildError::BadName(_))));
+        assert!(matches!(
+            Pkgbuild::new().name("Bad Name!"),
+            Err(PkgbuildError::BadName(_))
+        ));
         assert!(matches!(Pkgbuild::new().name("ok-name_1"), Ok(_)));
     }
 
     #[test]
     fn pkgrel_zero_fails() {
-        assert!(matches!(Pkgbuild::new().pkgrel(0), Err(PkgbuildError::BadPkgrel(_))));
+        assert!(matches!(
+            Pkgbuild::new().pkgrel(0),
+            Err(PkgbuildError::BadPkgrel(_))
+        ));
     }
 
     #[test]
     fn unknown_arch_fails() {
-        assert!(matches!(Pkgbuild::new().arch("mips"), Err(PkgbuildError::BadArch(_))));
+        assert!(matches!(
+            Pkgbuild::new().arch("mips"),
+            Err(PkgbuildError::BadArch(_))
+        ));
     }
 
     #[test]
     fn duplicate_source_fails() {
         let mut p = build().unwrap();
-        assert!(matches!(p.source("https://example.com/a.tar.gz", "x"), Err(PkgbuildError::DuplicateSource(_))));
+        assert!(matches!(
+            p.source("https://example.com/a.tar.gz", "x"),
+            Err(PkgbuildError::DuplicateSource(_))
+        ));
     }
 
     #[test]
     fn render_requires_required_fields() {
-        assert!(matches!(Pkgbuild::new().render(), Err(PkgbuildError::EmptyField(_))));
+        assert!(matches!(
+            Pkgbuild::new().render(),
+            Err(PkgbuildError::EmptyField(_))
+        ));
     }
-
 }
 
 /// Backwards-compatible component handle (kept for existing callers/tests).
 #[derive(Debug, Default)]
-pub struct Component {
-    name: &'static str,
-}
+pub struct Component;
 
 impl Component {
     /// Create the component handle.
     pub fn new() -> Self {
-        Self { name: "SigmaOS Component" }
+        Self
     }
 }

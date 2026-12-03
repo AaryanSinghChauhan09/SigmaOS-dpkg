@@ -1,10 +1,16 @@
 [package]
 name = "sigmaos_dpkg"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "SigmaOS dpkg component SigmaOS-native component"
+description = "SigmaOS dpkg component — Debian control parsing, .deb archives, status database"
 
 [lib]
 name = "sigmaos_dpkg"
 path = "src/lib.rs"
+
+[dependencies]
+flate2 = "1"
+tar = "0.4"
+xz2 = "0.1"
+zstd = "0.13"
