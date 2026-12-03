@@ -11,7 +11,7 @@ pub mod control;
 pub mod db;
 pub mod deb;
 
-pub use control::{Control, DebianVersion, Dependency, Relation};
+pub use control::{Control, ControlError, DebianVersion, Dependency, Relation};
 pub use db::{DbError, InstallState, InstalledPackage, StatusDb};
 pub use deb::{read_control, DebArchive, DebError, DebMember};
 
