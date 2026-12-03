@@ -65,6 +65,50 @@ pub struct InstalledPackage {
     pub state: InstallState,
 }
 
+impl InstalledPackage {
+    /// Render this record as a dpkg-status stanza (`/var/lib/dpkg/status`
+    /// format). Fields not tracked by this component are omitted.
+    pub fn to_stanza(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("Package: {}\n", self.name));
+        let status = match self.state {
+            InstallState::Installed => "install ok installed",
+            InstallState::ConfigFiles => "deinstall ok config-files",
+        };
+        out.push_str(&format!("Status: {status}\n"));
+        out.push_str("Priority: optional\n");
+        out.push_str("Section: unknown\n");
+        out.push_str("Installed-Size: 0\n");
+        out.push_str(&format!("Architecture: {}\n", self.architecture));
+        if !self.version.to_string().is_empty() {
+            out.push_str(&format!("Version: {}\n", self.version));
+        }
+        if !self.depends.is_empty() {
+            let deps = self
+                .depends
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("Depends: {deps}\n"));
+        }
+        if !self.pre_depends.is_empty() {
+            let deps = self
+                .pre_depends
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("Pre-Depends: {deps}\n"));
+        }
+        if !self.provides.is_empty() {
+            out.push_str(&format!("Provides: {}\n", self.provides.join(", ")));
+        }
+        out.push('\n');
+        out
+    }
+}
+
 /// In-memory dpkg status database.
 #[derive(Debug, Clone, Default)]
 pub struct StatusDb {
@@ -131,18 +175,12 @@ impl StatusDb {
         pkg.depends.iter().chain(pkg.pre_depends.iter())
     }
 
-    /// Install a package described by its control stanza.
-    ///
-    /// Fails fast when the package is already installed or any `Depends` /
-    /// `Pre-Depends` entry is unsatisfied.
-    pub fn install(&mut self, control: &Control) -> Result<(), DbError> {
+    /// Build an [`InstalledPackage`] record from a control stanza.
+    fn record_from_control(control: &Control) -> Result<InstalledPackage, DbError> {
         let name = control
             .package()
             .map_err(|e| DbError::InvalidPackage(e.to_string()))?
             .to_string();
-        if self.get(&name).is_some() {
-            return Err(DbError::AlreadyInstalled(name));
-        }
         let version = control
             .version()
             .map_err(|e| DbError::InvalidPackage(e.to_string()))?;
@@ -160,25 +198,44 @@ impl StatusDb {
                     .collect()
             })
             .unwrap_or_default();
-
-        let record = InstalledPackage {
-            name: name.clone(),
+        Ok(InstalledPackage {
+            name,
             version,
             architecture: control.get("Architecture").unwrap_or("all").to_string(),
-            depends: depends.clone(),
-            pre_depends: pre_depends.clone(),
+            depends,
+            pre_depends,
             provides,
             state: InstallState::Installed,
-        };
+        })
+    }
 
+    /// Install a package described by its control stanza.
+    ///
+    /// Fails fast when the package is already installed or any `Depends` /
+    /// `Pre-Depends` entry is unsatisfied.
+    pub fn install(&mut self, control: &Control) -> Result<(), DbError> {
+        let record = Self::record_from_control(control)?;
+        if self.get(&record.name).is_some() {
+            return Err(DbError::AlreadyInstalled(record.name));
+        }
         // Verify all hard dependencies against the pre-insert state.
-        for dep in depends.iter().chain(pre_depends.iter()) {
+        for dep in record.depends.iter().chain(record.pre_depends.iter()) {
             if !self.satisfies(dep) {
                 return Err(DbError::UnsatisfiedDependency(dep_display(dep)));
             }
         }
+        self.packages.insert(record.name.clone(), record);
+        Ok(())
+    }
 
-        self.packages.insert(name, record);
+    /// Install without dependency verification (explicit administrator
+    /// override, like `dpkg --force-depends`).
+    pub fn force_install(&mut self, control: &Control) -> Result<(), DbError> {
+        let record = Self::record_from_control(control)?;
+        if self.get(&record.name).is_some() {
+            return Err(DbError::AlreadyInstalled(record.name));
+        }
+        self.packages.insert(record.name.clone(), record);
         Ok(())
     }
 
@@ -209,6 +266,70 @@ impl StatusDb {
             .remove(name)
             .map(|_| ())
             .ok_or_else(|| DbError::NotInstalled(name.to_string()))
+    }
+
+    /// Load a status database from dpkg-status stanza text. Dependency
+    /// checks are bypassed — the file is assumed to be a consistent snapshot.
+    pub fn load_status(text: &str) -> Self {
+        let mut db = Self::new();
+        for stanza in crate::control::Control::parse_all(text) {
+            let Ok(name) = stanza.package().map(str::to_string) else {
+                continue;
+            };
+            let Ok(version) = stanza.version() else {
+                continue;
+            };
+            let state = match stanza.get("Status") {
+                Some(s) if s.contains("config-files") => InstallState::ConfigFiles,
+                _ => InstallState::Installed,
+            };
+            let record = InstalledPackage {
+                name: name.clone(),
+                version,
+                architecture: stanza.get("Architecture").unwrap_or("all").to_string(),
+                depends: stanza.dependencies("Depends").unwrap_or_default(),
+                pre_depends: stanza.dependencies("Pre-Depends").unwrap_or_default(),
+                provides: stanza
+                    .get("Provides")
+                    .map(|v| {
+                        v.split(',')
+                            .filter_map(|s| s.split_whitespace().next().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                state,
+            };
+            db.packages.insert(name, record);
+        }
+        db
+    }
+
+    /// Serialize the database to dpkg-status stanza text.
+    pub fn to_status(&self) -> String {
+        let mut out = String::new();
+        for pkg in self.packages.values() {
+            out.push_str(&pkg.to_stanza());
+        }
+        out
+    }
+
+    /// Load a status database from a file path.
+    pub fn load_status_file(path: &std::path::Path) -> std::io::Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(Self::load_status(&text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Write the database to a file path atomically (temp + rename).
+    pub fn save_status_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, self.to_status())?;
+        std::fs::rename(&tmp, path)
     }
 
     /// Compute a dependency-safe install order for `names` via Kahn's
@@ -397,6 +518,58 @@ mod tests {
         assert_eq!(rec.name, "app");
         assert!(db.get("app").is_none());
         assert!(matches!(db.remove("app"), Err(DbError::NotInstalled(_))));
+    }
+
+    #[test]
+    fn status_stanza_roundtrip() {
+        // Arrange
+        let mut db = StatusDb::new();
+        db.install(&control("app", "1.0-1", "liba (>= 1.0)"))
+            .unwrap_err();
+        db.force_install(&control("liba", "2.0-1", "")).unwrap();
+        db.force_install(&control("app", "1.0-1", "liba (>= 1.0)"))
+            .unwrap();
+        // Act
+        let text = db.to_status();
+        let loaded = StatusDb::load_status(&text);
+        // Assert
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.get("app").unwrap().version.to_string(), "1.0-1");
+        assert!(text.contains("Status: install ok installed"));
+        assert!(text.contains("Depends: liba (>= 1.0)"));
+    }
+
+    #[test]
+    fn load_status_parses_real_dpkg_format() {
+        // Arrange — mirrors /var/lib/dpkg/status stanza layout.
+        let text = concat!(
+            "Package: bash\n",
+            "Status: install ok installed\n",
+            "Priority: optional\n",
+            "Section: shells\n",
+            "Installed-Size: 7200\n",
+            "Maintainer: Someone <s@x>\n",
+            "Architecture: amd64\n",
+            "Version: 5.2.21-2ubuntu4\n",
+            "Depends: base-files (>= 2.1.12),\n",
+            " debianutils (>= 5.6-0.1)\n",
+            "Description: GNU Bourne Again SHell\n",
+            " long description\n",
+            "\n",
+            "Package: orphan\n",
+            "Status: deinstall ok config-files\n",
+            "Version: 0.1-1\n",
+            "Architecture: all\n",
+            "\n",
+        );
+        // Act
+        let db = StatusDb::load_status(text);
+        // Assert
+        assert_eq!(db.len(), 1);
+        let bash = db.get("bash").unwrap();
+        assert_eq!(bash.version.to_string(), "5.2.21-2ubuntu4");
+        assert_eq!(bash.depends.len(), 2);
+        assert!(db.get("orphan").is_none());
     }
 
     #[test]

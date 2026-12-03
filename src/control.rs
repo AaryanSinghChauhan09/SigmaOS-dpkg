@@ -227,6 +227,18 @@ impl Relation {
     }
 }
 
+impl fmt::Display for Relation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::StrictlyEarlier => "<<",
+            Self::EarlierOrEqual => "<=",
+            Self::Equal => "=",
+            Self::GreaterOrEqual => ">=",
+            Self::StrictlyLater => ">>",
+        })
+    }
+}
+
 /// A single alternative within a dependency (e.g. `foo (>= 1.0)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DepAlternative {
@@ -236,6 +248,34 @@ pub struct DepAlternative {
     pub arches: Vec<String>,
     /// Build-profile restrictions `<...>`; preserved verbatim, ignored here.
     pub profiles: Option<String>,
+}
+
+impl fmt::Display for DepAlternative {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.name)?;
+        if let Some((rel, ver)) = &self.relation {
+            write!(f, " ({rel} {ver})")?;
+        }
+        if !self.arches.is_empty() {
+            write!(f, " [{}]", self.arches.join(" "))?;
+        }
+        if let Some(p) = &self.profiles {
+            write!(f, " <{p}>")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Dependency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, alt) in self.alternatives.iter().enumerate() {
+            if i > 0 {
+                write!(f, " | ")?;
+            }
+            write!(f, "{alt}")?;
+        }
+        Ok(())
+    }
 }
 
 /// A comma-separated dependency entry: alternatives joined by `|`.
@@ -372,6 +412,32 @@ impl Control {
             return Err(ControlError::MissingField("Package"));
         }
         Ok(Self { fields })
+    }
+
+    /// Parse every stanza in a multi-paragraph control file (e.g. the dpkg
+    /// status database). Stanzas without a `Package` field are skipped.
+    pub fn parse_all(text: &str) -> Vec<Self> {
+        let mut out = Vec::new();
+        let mut stanza = String::new();
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                if !stanza.trim().is_empty() {
+                    if let Ok(c) = Self::parse(&stanza) {
+                        out.push(c);
+                    }
+                    stanza.clear();
+                }
+            } else {
+                stanza.push_str(line);
+                stanza.push('\n');
+            }
+        }
+        if !stanza.trim().is_empty() {
+            if let Ok(c) = Self::parse(&stanza) {
+                out.push(c);
+            }
+        }
+        out
     }
 
     /// Convenience accessor for a field.

@@ -9,6 +9,10 @@ description = "SigmaOS dpkg component — Debian control parsing, .deb archives,
 name = "sigmaos_dpkg"
 path = "src/lib.rs"
 
+[[bin]]
+name = "sigmaos-dpkg"
+path = "src/main.rs"
+
 [dependencies]
 flate2 = "1"
 tar = "0.4"
