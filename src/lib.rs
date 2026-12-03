@@ -7,10 +7,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod build;
 pub mod control;
 pub mod db;
 pub mod deb;
 
+pub use build::{build_deb, BuildError, Compression, DebFile, DebSpec};
 pub use control::{Control, ControlError, DebianVersion, Dependency, Relation};
 pub use db::{DbError, InstallState, InstalledPackage, StatusDb};
 pub use deb::{read_control, DebArchive, DebError, DebMember};
@@ -255,7 +257,7 @@ mod tests {
             Pkgbuild::new().name("Bad Name!"),
             Err(PkgbuildError::BadName(_))
         ));
-        assert!(matches!(Pkgbuild::new().name("ok-name_1"), Ok(_)));
+        assert!(Pkgbuild::new().name("ok-name_1").is_ok());
     }
 
     #[test]
@@ -276,7 +278,7 @@ mod tests {
 
     #[test]
     fn duplicate_source_fails() {
-        let mut p = build().unwrap();
+        let p = build().unwrap();
         assert!(matches!(
             p.source("https://example.com/a.tar.gz", "x"),
             Err(PkgbuildError::DuplicateSource(_))
