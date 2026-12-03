@@ -183,6 +183,17 @@ impl DebArchive {
 
     /// List the file paths contained in `data.tar.*` (payload contents).
     pub fn data_files(&self) -> Result<Vec<String>, DebError> {
+        Ok(self
+            .data_payload()?
+            .into_iter()
+            .map(|(p, _, _)| p)
+            .collect())
+    }
+
+    /// Extract `(path, contents, mode)` triples for every regular file in
+    /// `data.tar.*`. Paths have the leading `./` stripped; mode is the
+    /// POSIX permission bits from the tar header.
+    pub fn data_payload(&self) -> Result<Vec<(String, Vec<u8>, u32)>, DebError> {
         let name = self
             .data_tar_name()
             .ok_or(DebError::MissingMember("data.tar"))?;
@@ -190,7 +201,25 @@ impl DebArchive {
             .member(name)
             .ok_or(DebError::MissingMember("data.tar"))?;
         let tar_bytes = decompress(&member.data, name)?;
-        list_tar_members(&tar_bytes)
+        let mut archive = tar::Archive::new(&tar_bytes[..]);
+        let mut out = Vec::new();
+        for entry in archive.entries().map_err(DebError::Io)? {
+            let mut entry = entry.map_err(DebError::Io)?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let path = entry
+                .path()
+                .map_err(DebError::Io)?
+                .to_string_lossy()
+                .trim_start_matches("./")
+                .to_string();
+            let mode = entry.header().mode().unwrap_or(0o644);
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).map_err(DebError::Io)?;
+            out.push((path, buf, mode));
+        }
+        Ok(out)
     }
 }
 
@@ -251,21 +280,6 @@ fn extract_tar_member(tar: &[u8], wanted: &str) -> Result<String, DebError> {
         }
     }
     Err(DebError::MissingMember("control"))
-}
-
-/// List all regular-file paths in an uncompressed tar stream.
-fn list_tar_members(tar: &[u8]) -> Result<Vec<String>, DebError> {
-    let mut archive = tar::Archive::new(tar);
-    let mut files = Vec::new();
-    for entry in archive.entries().map_err(DebError::Io)? {
-        let entry = entry.map_err(DebError::Io)?;
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let path = entry.path().map_err(DebError::Io)?;
-        files.push(path.to_string_lossy().trim_start_matches("./").to_string());
-    }
-    Ok(files)
 }
 
 /// Convenience: parse a `.deb` and return its control stanza in one call.

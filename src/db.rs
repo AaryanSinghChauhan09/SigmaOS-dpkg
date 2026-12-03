@@ -62,6 +62,11 @@ pub struct InstalledPackage {
     pub pre_depends: Vec<Dependency>,
     /// Names this package `Provides` (version-less for now).
     pub provides: Vec<String>,
+    /// Payload file paths installed by this package (`dpkg -L` data).
+    pub files: Vec<String>,
+    /// MD5 checksums of payload files at install time (`dpkg -V` data),
+    /// stored as `(path, hex-md5)` pairs.
+    pub md5sums: Vec<(String, String)>,
     pub state: InstallState,
 }
 
@@ -205,6 +210,8 @@ impl StatusDb {
             depends,
             pre_depends,
             provides,
+            files: Vec::new(),
+            md5sums: Vec::new(),
             state: InstallState::Installed,
         })
     }
@@ -260,6 +267,161 @@ impl StatusDb {
         Ok(self.packages.remove(name).expect("checked above"))
     }
 
+    /// Record the payload files (and their MD5 checksums) installed by a
+    /// package — the data behind `dpkg -L` and `dpkg -V`.
+    pub fn record_payload(
+        &mut self,
+        name: &str,
+        payload: &[(String, Vec<u8>)],
+    ) -> Result<(), DbError> {
+        let pkg = self
+            .packages
+            .get_mut(name)
+            .ok_or_else(|| DbError::NotInstalled(name.to_string()))?;
+        pkg.files = payload.iter().map(|(p, _)| p.clone()).collect();
+        pkg.md5sums = payload
+            .iter()
+            .map(|(p, data)| (p.clone(), md5_hex(data)))
+            .collect();
+        Ok(())
+    }
+
+    /// Installed payload paths for a package (`dpkg -L` equivalent).
+    pub fn files(&self, name: &str) -> Option<&[String]> {
+        self.get(name).map(|p| p.files.as_slice())
+    }
+
+    /// Render the `md5sums` info-file content for a package.
+    pub fn md5sums_file(&self, name: &str) -> Option<String> {
+        let pkg = self.get(name)?;
+        let mut out = String::new();
+        for (path, sum) in &pkg.md5sums {
+            out.push_str(&format!("{sum}  {path}\n"));
+        }
+        Some(out)
+    }
+
+    /// Render the `.list` info-file content for a package.
+    pub fn list_file(&self, name: &str) -> Option<String> {
+        let pkg = self.get(name)?;
+        let mut out = String::new();
+        for path in &pkg.files {
+            out.push_str(path);
+            out.push('\n');
+        }
+        Some(out)
+    }
+
+    /// Verify installed payload files against recorded MD5sums
+    /// (`dpkg -V` equivalent). `root` is the filesystem root the package
+    /// was installed under (e.g. `/` or a chroot path). Returns one
+    /// description per missing or modified file.
+    pub fn verify(&self, root: &std::path::Path, name: &str) -> Result<Vec<String>, DbError> {
+        let pkg = self
+            .get(name)
+            .ok_or_else(|| DbError::NotInstalled(name.to_string()))?;
+        let mut problems = Vec::new();
+        for (path, expected) in &pkg.md5sums {
+            let full = root.join(path);
+            match std::fs::read(&full) {
+                Ok(data) => {
+                    if md5_hex(&data) != *expected {
+                        problems.push(format!("{path}: checksum differs"));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    problems.push(format!("{path}: missing"));
+                }
+                Err(e) => problems.push(format!("{path}: unreadable: {e}")),
+            }
+        }
+        Ok(problems)
+    }
+
+    /// Write dpkg-info files (`<pkg>.list`, `<pkg>.md5sums`) into `info_dir`.
+    pub fn save_info_files(&self, info_dir: &std::path::Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(info_dir)?;
+        for pkg in self.packages.values() {
+            if pkg.state != InstallState::Installed {
+                continue;
+            }
+            if !pkg.files.is_empty() {
+                let mut list = String::new();
+                for p in &pkg.files {
+                    list.push_str(p);
+                    list.push('\n');
+                }
+                std::fs::write(info_dir.join(format!("{}.list", pkg.name)), list)?;
+            }
+            if !pkg.md5sums.is_empty() {
+                let mut sums = String::new();
+                for (p, s) in &pkg.md5sums {
+                    sums.push_str(&format!("{s}  {p}\n"));
+                }
+                std::fs::write(info_dir.join(format!("{}.md5sums", pkg.name)), sums)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Load payload metadata (`files`, `md5sums`) from a directory of
+    /// `<pkg>.list` / `<pkg>.md5sums` info files into matching records.
+    pub fn load_info_files(&mut self, info_dir: &std::path::Path) -> std::io::Result<()> {
+        let entries = match std::fs::read_dir(info_dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let fname = fname.to_string_lossy();
+            if let Some(pkg_name) = fname.strip_suffix(".list") {
+                if let Some(pkg) = self.packages.get_mut(pkg_name) {
+                    if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                        pkg.files = text
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(String::from)
+                            .collect();
+                    }
+                }
+            } else if let Some(pkg_name) = fname.strip_suffix(".md5sums") {
+                if let Some(pkg) = self.packages.get_mut(pkg_name) {
+                    if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                        pkg.md5sums = text
+                            .lines()
+                            .filter_map(|l| {
+                                let (sum, path) = l.split_once("  ")?;
+                                Some((path.trim().to_string(), sum.trim().to_string()))
+                            })
+                            .collect();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete `<pkg>.list` / `<pkg>.md5sums` info files (missing files are OK).
+    pub fn remove_info_files(info_dir: &std::path::Path, name: &str) -> std::io::Result<()> {
+        for ext in ["list", "md5sums"] {
+            let p = info_dir.join(format!("{name}.{ext}"));
+            match std::fs::remove_file(&p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Write dpkg-info files (`<pkg>.list`, `<pkg>.md5sums`) under
+    /// `<root>/var/lib/dpkg/info/`, mirroring the real dpkg layout.
+    pub fn save_info_dir(&self, root: &std::path::Path) -> std::io::Result<()> {
+        self.save_info_files(&root.join("var/lib/dpkg/info"))
+    }
+
     /// Purge all state for a package entirely.
     pub fn purge(&mut self, name: &str) -> Result<(), DbError> {
         self.packages
@@ -297,6 +459,8 @@ impl StatusDb {
                             .collect()
                     })
                     .unwrap_or_default(),
+                files: Vec::new(),
+                md5sums: Vec::new(),
                 state,
             };
             db.packages.insert(name, record);
@@ -399,6 +563,12 @@ impl StatusDb {
         }
         Ok(order)
     }
+}
+
+/// Hex-encoded MD5 digest, matching dpkg's md5sums format.
+fn md5_hex(data: &[u8]) -> String {
+    use md5::Digest;
+    format!("{:x}", md5::Md5::digest(data))
 }
 
 /// Human-readable rendering of a dependency for error messages.
@@ -570,6 +740,93 @@ mod tests {
         assert_eq!(bash.version.to_string(), "5.2.21-2ubuntu4");
         assert_eq!(bash.depends.len(), 2);
         assert!(db.get("orphan").is_none());
+    }
+
+    #[test]
+    fn record_payload_and_verify() {
+        // Arrange
+        let mut db = StatusDb::new();
+        db.force_install(&control("hello", "1.0-1", "")).unwrap();
+        let payload = vec![
+            ("usr/bin/hello".to_string(), b"#!/bin/sh\n".to_vec()),
+            ("etc/hello.conf".to_string(), b"key=value\n".to_vec()),
+        ];
+        // Act
+        db.record_payload("hello", &payload).unwrap();
+        // Assert
+        assert_eq!(db.files("hello").unwrap().len(), 2);
+        let sums = db.md5sums_file("hello").unwrap();
+        assert!(sums.contains("usr/bin/hello"));
+        assert!(sums.split_whitespace().next().unwrap().len() == 32);
+    }
+
+    #[test]
+    fn verify_detects_modified_and_missing_files() {
+        // Arrange
+        let dir = std::env::temp_dir().join(format!("dpkg-verify-{}", std::process::id()));
+        let root = dir.join("root");
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+        let mut db = StatusDb::new();
+        db.force_install(&control("hello", "1.0-1", "")).unwrap();
+        db.record_payload(
+            "hello",
+            &[("usr/bin/hello".to_string(), b"good\n".to_vec())],
+        )
+        .unwrap();
+        std::fs::write(root.join("usr/bin/hello"), b"tampered\n").unwrap();
+        // Act
+        let problems = db.verify(&root, "hello").unwrap();
+        // Assert
+        assert_eq!(problems, vec!["usr/bin/hello: checksum differs"]);
+        std::fs::remove_file(root.join("usr/bin/hello")).unwrap();
+        let problems = db.verify(&root, "hello").unwrap();
+        assert_eq!(problems, vec!["usr/bin/hello: missing"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn info_files_roundtrip() {
+        // Arrange
+        let dir = std::env::temp_dir().join(format!("dpkg-info-rt-{}", std::process::id()));
+        let mut db = StatusDb::new();
+        db.force_install(&control("hello", "1.0-1", "")).unwrap();
+        db.record_payload("hello", &[("usr/bin/hello".to_string(), b"x".to_vec())])
+            .unwrap();
+        // Act
+        db.save_info_files(&dir).unwrap();
+        let mut loaded = StatusDb::new();
+        loaded
+            .force_install(&control("hello", "1.0-1", ""))
+            .unwrap();
+        loaded.load_info_files(&dir).unwrap();
+        // Assert
+        assert_eq!(
+            loaded.files("hello").unwrap(),
+            &["usr/bin/hello".to_string()]
+        );
+        assert!(loaded
+            .md5sums_file("hello")
+            .unwrap()
+            .contains("usr/bin/hello"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_info_dir_writes_dpkg_layout() {
+        // Arrange
+        let dir = std::env::temp_dir().join(format!("dpkg-info-{}", std::process::id()));
+        let mut db = StatusDb::new();
+        db.force_install(&control("hello", "1.0-1", "")).unwrap();
+        db.record_payload("hello", &[("usr/bin/hello".to_string(), b"x".to_vec())])
+            .unwrap();
+        // Act
+        db.save_info_dir(&dir).unwrap();
+        // Assert
+        let list = std::fs::read_to_string(dir.join("var/lib/dpkg/info/hello.list")).unwrap();
+        assert_eq!(list, "usr/bin/hello\n");
+        let sums = std::fs::read_to_string(dir.join("var/lib/dpkg/info/hello.md5sums")).unwrap();
+        assert!(sums.contains("  usr/bin/hello"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,20 +1,22 @@
 //! sigmaos-dpkg — SigmaOS dpkg-compatible package tool.
 //!
 //! Commands:
-//!   install <file.deb>...   Install local .deb packages into the status DB
-//!   install --force <file.deb>...   Skip dependency verification
-//!   remove <pkg>...         Remove packages (refuses on reverse deps)
-//!   purge <pkg>...          Remove all package state
-//!   list                    List installed packages
-//!   info <pkg>              Show status record for a package
-//!   inspect <file.deb>      Dump a .deb control stanza
-//!   status-file             Print the status database path
+//!   install [--force] [--root DIR] <file.deb>...
+//!   remove|purge <pkg>...
+//!   list
+//!   info <pkg>
+//!   files <pkg>           List payload files (dpkg -L)
+//!   md5sums <pkg>         Show recorded checksums
+//!   verify <pkg>          Verify payload checksums (dpkg -V)
+//!   inspect <file.deb>    Dump a .deb control stanza
+//!   status-file           Print the status database path
 //!
 //! Status DB: `$SIGMAOS_DPKG_STATUS`, else `$XDG_STATE_HOME/sigmaos/status`,
-//! else `~/.local/state/sigmaos/status`.
+//! else `~/.local/state/sigmaos/status`. `--root` unpacks payload files
+//! beneath DIR (default: status-only operation).
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use sigmaos_dpkg::{read_control, DebArchive, StatusDb};
@@ -34,10 +36,13 @@ fn usage() -> ! {
     eprintln!(
         "usage: sigmaos-dpkg <command>\n\
          commands:\n\
-         \x20 install [--force] <file.deb>...\n\
+         \x20 install [--force] [--root DIR] <file.deb>...\n\
          \x20 remove|purge <pkg>...\n\
          \x20 list\n\
          \x20 info <pkg>\n\
+         \x20 files <pkg>\n\
+         \x20 md5sums <pkg>\n\
+         \x20 verify <pkg>\n\
          \x20 inspect <file.deb>\n\
          \x20 status-file"
     );
@@ -49,6 +54,56 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// Info-file directory mirroring the status file's location:
+/// `<status-dir>/info` (for `/var/lib/dpkg/status` this yields the real
+/// `/var/lib/dpkg/info`).
+fn info_dir(status_path: &Path) -> PathBuf {
+    status_path
+        .parent()
+        .map(|p| p.join("info"))
+        .unwrap_or_else(|| PathBuf::from("info"))
+}
+
+fn load_db(path: &Path) -> Result<StatusDb, String> {
+    let mut db = StatusDb::load_status_file(path)
+        .map_err(|e| format!("cannot load {}: {e}", path.display()))?;
+    db.load_info_files(&info_dir(path))
+        .map_err(|e| format!("cannot load info files: {e}"))?;
+    Ok(db)
+}
+
+fn save_db(db: &StatusDb, path: &Path) -> Result<(), String> {
+    db.save_status_file(path)
+        .map_err(|e| format!("cannot save {}: {e}", path.display()))?;
+    db.save_info_files(&info_dir(path))
+        .map_err(|e| format!("cannot save info files: {e}"))
+}
+
+/// Write one payload file beneath `root`, refusing traversal paths.
+fn unpack_file(root: &Path, path: &str, data: &[u8], mode: u32) -> Result<(), String> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return Err(format!("unsafe payload path: {path}"));
+    }
+    let full = root.join(path);
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&full, data).map_err(|e| format!("cannot write {}: {e}", full.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&full, std::fs::Permissions::from_mode(mode & 0o7777))
+            .map_err(|e| format!("cannot chmod {}: {e}", full.display()))?;
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let mut args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -56,9 +111,24 @@ fn main() -> ExitCode {
     }
     let cmd = args.remove(0);
     let mut force = false;
-    if cmd == "install" && args.first().map(String::as_str) == Some("--force") {
-        force = true;
-        args.remove(0);
+    let mut root: Option<PathBuf> = None;
+    if cmd == "install" {
+        while let Some(flag) = args.first().map(String::as_str) {
+            match flag {
+                "--force" => {
+                    force = true;
+                    args.remove(0);
+                }
+                "--root" => {
+                    if args.len() < 2 {
+                        usage();
+                    }
+                    root = Some(PathBuf::from(&args[1]));
+                    args.drain(0..2);
+                }
+                _ => break,
+            }
+        }
     }
     if args.is_empty() && cmd != "list" && cmd != "status-file" {
         usage();
@@ -68,16 +138,20 @@ fn main() -> ExitCode {
 
     match cmd.as_str() {
         "install" => {
-            let mut db = match StatusDb::load_status_file(&path) {
+            let mut db = match load_db(&path) {
                 Ok(d) => d,
-                Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
+                Err(e) => return fail(e),
             };
             for deb in &args {
                 let bytes = match std::fs::read(deb) {
                     Ok(b) => b,
                     Err(e) => return fail(format!("cannot read {deb}: {e}")),
                 };
-                let control = match read_control(&bytes) {
+                let archive = match DebArchive::parse(&bytes) {
+                    Ok(a) => a,
+                    Err(e) => return fail(format!("{deb}: {e}")),
+                };
+                let control = match archive.control() {
                     Ok(c) => c,
                     Err(e) => return fail(format!("{deb}: {e}")),
                 };
@@ -87,19 +161,38 @@ fn main() -> ExitCode {
                 } else {
                     db.install(&control)
                 };
-                match result {
-                    Ok(()) => println!("installed {name} from {deb}"),
-                    Err(e) => return fail(format!("{deb}: {e}")),
+                if let Err(e) = result {
+                    return fail(format!("{deb}: {e}"));
                 }
+                // Record payload metadata and optionally unpack files.
+                let payload = match archive.data_payload() {
+                    Ok(p) => p,
+                    Err(e) => return fail(format!("{deb}: {e}")),
+                };
+                let pairs: Vec<(String, Vec<u8>)> = payload
+                    .iter()
+                    .map(|(p, d, _)| (p.clone(), d.clone()))
+                    .collect();
+                if let Err(e) = db.record_payload(&name, &pairs) {
+                    return fail(format!("{deb}: {e}"));
+                }
+                if let Some(root) = &root {
+                    for (p, d, m) in &payload {
+                        if let Err(e) = unpack_file(root, p, d, *m) {
+                            return fail(format!("{deb}: {e}"));
+                        }
+                    }
+                }
+                println!("installed {name} from {deb}");
             }
-            if let Err(e) = db.save_status_file(&path) {
-                return fail(format!("cannot save {}: {e}", path.display()));
+            if let Err(e) = save_db(&db, &path) {
+                return fail(e);
             }
         }
         "remove" | "purge" => {
-            let mut db = match StatusDb::load_status_file(&path) {
+            let mut db = match load_db(&path) {
                 Ok(d) => d,
-                Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
+                Err(e) => return fail(e),
             };
             for pkg in &args {
                 let result = if cmd == "purge" {
@@ -108,18 +201,23 @@ fn main() -> ExitCode {
                     db.remove(pkg).map(|_| ())
                 };
                 match result {
-                    Ok(()) => println!("{cmd} {pkg}"),
+                    Ok(()) => {
+                        println!("{cmd} {pkg}");
+                        if let Err(e) = StatusDb::remove_info_files(&info_dir(&path), pkg) {
+                            return fail(format!("cannot remove info files for {pkg}: {e}"));
+                        }
+                    }
                     Err(e) => return fail(format!("{pkg}: {e}")),
                 }
             }
-            if let Err(e) = db.save_status_file(&path) {
-                return fail(format!("cannot save {}: {e}", path.display()));
+            if let Err(e) = save_db(&db, &path) {
+                return fail(e);
             }
         }
         "list" => {
-            let db = match StatusDb::load_status_file(&path) {
+            let db = match load_db(&path) {
                 Ok(d) => d,
-                Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
+                Err(e) => return fail(e),
             };
             for name in db.package_names() {
                 println!("{name}");
@@ -129,13 +227,56 @@ fn main() -> ExitCode {
             if args.len() != 1 {
                 usage();
             }
-            let db = match StatusDb::load_status_file(&path) {
+            let db = match load_db(&path) {
                 Ok(d) => d,
-                Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
+                Err(e) => return fail(e),
             };
             match db.get(&args[0]) {
                 Some(p) => print!("{}", p.to_stanza()),
                 None => return fail(format!("package not installed: {}", args[0])),
+            }
+        }
+        "files" | "md5sums" => {
+            if args.len() != 1 {
+                usage();
+            }
+            let db = match load_db(&path) {
+                Ok(d) => d,
+                Err(e) => return fail(e),
+            };
+            let content = if cmd == "files" {
+                db.list_file(&args[0])
+            } else {
+                db.md5sums_file(&args[0])
+            };
+            match content {
+                Some(c) => print!("{c}"),
+                None => return fail(format!("no {} data for package: {}", cmd, args[0])),
+            }
+        }
+        "verify" => {
+            if args.len() != 1 {
+                usage();
+            }
+            let db = match load_db(&path) {
+                Ok(d) => d,
+                Err(e) => return fail(e),
+            };
+            let vroot = env::var("SIGMAOS_DPKG_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("/"));
+            match db.verify(&vroot, &args[0]) {
+                Ok(problems) => {
+                    if problems.is_empty() {
+                        println!("{}: OK", args[0]);
+                    } else {
+                        for p in &problems {
+                            println!("{}: {p}", args[0]);
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                }
+                Err(e) => return fail(format!("{}: {e}", args[0])),
             }
         }
         "inspect" => {
@@ -146,7 +287,7 @@ fn main() -> ExitCode {
                 Ok(b) => b,
                 Err(e) => return fail(format!("cannot read {}: {e}", args[0])),
             };
-            match DebArchive::parse(&bytes).and_then(|a| a.control()) {
+            match read_control(&bytes) {
                 Ok(c) => {
                     for (k, v) in &c.fields {
                         println!("{k}: {v}");
