@@ -15,8 +15,10 @@
 //! Status DB: `$SIGMAOS_DPKG_STATUS`, else `$XDG_STATE_HOME/sigmaos/status`,
 //! else `~/.local/state/sigmaos/status`. `--root` unpacks payload files
 //! beneath DIR and deletes them on remove/purge (default: status-only
-//! operation). Installing an already-present package performs an upgrade
-//! with dpkg-style conffile handling: locally modified conffiles are kept.
+//! operation). With `--root`, maintainer scripts (preinst/postinst/
+//! prerm/postrm) are also executed with dpkg phase arguments. Installing
+//! an already-present package performs an upgrade with dpkg-style
+//! conffile handling: locally modified conffiles are kept.
 
 use std::env;
 use std::path::{Path, PathBuf};
