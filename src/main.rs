@@ -2,18 +2,21 @@
 //!
 //! Commands:
 //!   install [--force] [--root DIR] <file.deb>...
-//!   remove|purge <pkg>...
+//!   remove|purge [--root DIR] <pkg>...
 //!   list
 //!   info <pkg>
 //!   files <pkg>           List payload files (dpkg -L)
 //!   md5sums <pkg>         Show recorded checksums
+//!   conffiles <pkg>       List configuration files
 //!   verify <pkg>          Verify payload checksums (dpkg -V)
 //!   inspect <file.deb>    Dump a .deb control stanza
 //!   status-file           Print the status database path
 //!
 //! Status DB: `$SIGMAOS_DPKG_STATUS`, else `$XDG_STATE_HOME/sigmaos/status`,
 //! else `~/.local/state/sigmaos/status`. `--root` unpacks payload files
-//! beneath DIR (default: status-only operation).
+//! beneath DIR and deletes them on remove/purge (default: status-only
+//! operation). Installing an already-present package performs an upgrade
+//! with dpkg-style conffile handling: locally modified conffiles are kept.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -37,11 +40,12 @@ fn usage() -> ! {
         "usage: sigmaos-dpkg <command>\n\
          commands:\n\
          \x20 install [--force] [--root DIR] <file.deb>...\n\
-         \x20 remove|purge <pkg>...\n\
+         \x20 remove|purge [--root DIR] <pkg>...\n\
          \x20 list\n\
          \x20 info <pkg>\n\
          \x20 files <pkg>\n\
          \x20 md5sums <pkg>\n\
+         \x20 conffiles <pkg>\n\
          \x20 verify <pkg>\n\
          \x20 inspect <file.deb>\n\
          \x20 status-file"
@@ -79,6 +83,14 @@ fn save_db(db: &StatusDb, path: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot save info files: {e}"))
 }
 
+/// Conffile paths in `Conffiles` are absolute (`/etc/...`) while payload
+/// paths are root-relative (`etc/...`); normalize for comparisons and
+/// for joining beneath `--root` (an unstripped absolute path would
+/// escape the root entirely).
+fn payload_path(p: &str) -> &str {
+    p.trim_start_matches('/')
+}
+
 /// Write one payload file beneath `root`, refusing traversal paths.
 fn unpack_file(root: &Path, path: &str, data: &[u8], mode: u32) -> Result<(), String> {
     if path.is_empty()
@@ -112,10 +124,10 @@ fn main() -> ExitCode {
     let cmd = args.remove(0);
     let mut force = false;
     let mut root: Option<PathBuf> = None;
-    if cmd == "install" {
+    if cmd == "install" || cmd == "remove" || cmd == "purge" {
         while let Some(flag) = args.first().map(String::as_str) {
             match flag {
-                "--force" => {
+                "--force" if cmd == "install" => {
                     force = true;
                     args.remove(0);
                 }
@@ -156,15 +168,7 @@ fn main() -> ExitCode {
                     Err(e) => return fail(format!("{deb}: {e}")),
                 };
                 let name = control.package().unwrap_or("?").to_string();
-                let result = if force {
-                    db.force_install(&control)
-                } else {
-                    db.install(&control)
-                };
-                if let Err(e) = result {
-                    return fail(format!("{deb}: {e}"));
-                }
-                // Record payload metadata and optionally unpack files.
+                // Payload metadata is needed by both install and upgrade.
                 let payload = match archive.data_payload() {
                     Ok(p) => p,
                     Err(e) => return fail(format!("{deb}: {e}")),
@@ -173,15 +177,49 @@ fn main() -> ExitCode {
                     .iter()
                     .map(|(p, d, _)| (p.clone(), d.clone()))
                     .collect();
-                if let Err(e) = db.record_payload(&name, &pairs) {
-                    return fail(format!("{deb}: {e}"));
+                let mut kept_conffiles: Vec<String> = Vec::new();
+                if db.contains(&name) {
+                    if force {
+                        // --force on an existing package: drop all state and
+                        // reinstall from scratch.
+                        if let Err(e) = db.purge(&name) {
+                            return fail(format!("{deb}: {e}"));
+                        }
+                    } else {
+                        // dpkg -i semantics: upgrade in place, preserving
+                        // locally modified conffiles.
+                        let up_root = root.clone().unwrap_or_else(|| PathBuf::from("/"));
+                        match db.upgrade(&control, &pairs, &up_root) {
+                            Ok(kept) => kept_conffiles = kept,
+                            Err(e) => return fail(format!("{deb}: {e}")),
+                        }
+                    }
+                }
+                if !db.contains(&name) {
+                    let result = if force {
+                        db.force_install(&control)
+                    } else {
+                        db.install(&control)
+                    };
+                    if let Err(e) = result {
+                        return fail(format!("{deb}: {e}"));
+                    }
+                    if let Err(e) = db.record_payload(&name, &pairs) {
+                        return fail(format!("{deb}: {e}"));
+                    }
                 }
                 if let Some(root) = &root {
                     for (p, d, m) in &payload {
+                        if kept_conffiles.iter().any(|k| payload_path(k) == p) {
+                            continue;
+                        }
                         if let Err(e) = unpack_file(root, p, d, *m) {
                             return fail(format!("{deb}: {e}"));
                         }
                     }
+                }
+                for k in &kept_conffiles {
+                    println!("kept modified conffile {k}");
                 }
                 println!("installed {name} from {deb}");
             }
@@ -195,6 +233,24 @@ fn main() -> ExitCode {
                 Err(e) => return fail(e),
             };
             for pkg in &args {
+                // Snapshot payload paths before the state transition so
+                // files can be deleted beneath --root afterwards.
+                let payload_files: Vec<String> =
+                    db.files(pkg).map(|f| f.to_vec()).unwrap_or_default();
+                let conf_paths: Vec<String> = db
+                    .conffiles(pkg)
+                    .map(|c| c.iter().map(|(p, _)| payload_path(p).to_string()).collect())
+                    .unwrap_or_default();
+                // Purge must also delete conffiles that remain after a
+                // prior `remove` (their payload list was already cleared).
+                let mut to_delete = payload_files.clone();
+                if cmd == "purge" {
+                    for c in &conf_paths {
+                        if !to_delete.contains(c) {
+                            to_delete.push(c.clone());
+                        }
+                    }
+                }
                 let result = if cmd == "purge" {
                     db.purge(pkg)
                 } else {
@@ -203,6 +259,25 @@ fn main() -> ExitCode {
                 match result {
                     Ok(()) => {
                         println!("{cmd} {pkg}");
+                        if let Some(root) = &root {
+                            for f in &to_delete {
+                                // `remove` keeps conffiles; `purge` deletes all.
+                                if cmd == "remove" && conf_paths.contains(f) {
+                                    continue;
+                                }
+                                let full = root.join(f);
+                                match std::fs::remove_file(&full) {
+                                    Ok(()) => {}
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                    Err(e) => {
+                                        return fail(format!(
+                                            "cannot remove {}: {e}",
+                                            full.display()
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                         if let Err(e) = StatusDb::remove_info_files(&info_dir(&path), pkg) {
                             return fail(format!("cannot remove info files for {pkg}: {e}"));
                         }
@@ -231,12 +306,12 @@ fn main() -> ExitCode {
                 Ok(d) => d,
                 Err(e) => return fail(e),
             };
-            match db.get(&args[0]) {
+            match db.get_record(&args[0]) {
                 Some(p) => print!("{}", p.to_stanza()),
                 None => return fail(format!("package not installed: {}", args[0])),
             }
         }
-        "files" | "md5sums" => {
+        "files" | "md5sums" | "conffiles" => {
             if args.len() != 1 {
                 usage();
             }
@@ -244,10 +319,16 @@ fn main() -> ExitCode {
                 Ok(d) => d,
                 Err(e) => return fail(e),
             };
-            let content = if cmd == "files" {
-                db.list_file(&args[0])
-            } else {
-                db.md5sums_file(&args[0])
+            let content = match cmd.as_str() {
+                "files" => db.list_file(&args[0]),
+                "md5sums" => db.md5sums_file(&args[0]),
+                _ => db.conffiles(&args[0]).map(|c| {
+                    let mut s = String::new();
+                    for (p, m) in c {
+                        s.push_str(&format!("{m} {p}\n"));
+                    }
+                    s
+                }),
             };
             match content {
                 Some(c) => print!("{c}"),

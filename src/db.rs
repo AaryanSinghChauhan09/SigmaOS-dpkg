@@ -67,6 +67,10 @@ pub struct InstalledPackage {
     /// MD5 checksums of payload files at install time (`dpkg -V` data),
     /// stored as `(path, hex-md5)` pairs.
     pub md5sums: Vec<(String, String)>,
+    /// Configuration files shipped by the package, as `(path, md5)` pairs
+    /// from the `Conffiles` control field. These survive `remove` and are
+    /// only deleted by `purge`.
+    pub conffiles: Vec<(String, String)>,
     pub state: InstallState,
 }
 
@@ -109,6 +113,12 @@ impl InstalledPackage {
         if !self.provides.is_empty() {
             out.push_str(&format!("Provides: {}\n", self.provides.join(", ")));
         }
+        if !self.conffiles.is_empty() {
+            out.push_str("Conffiles:\n");
+            for (path, md5) in &self.conffiles {
+                out.push_str(&format!(" {md5} {path}\n"));
+            }
+        }
         out.push('\n');
         out
     }
@@ -142,6 +152,22 @@ impl StatusDb {
         self.packages
             .get(name)
             .filter(|p| p.state == InstallState::Installed)
+    }
+
+    /// Look up a package record in any state, including `ConfigFiles`.
+    pub fn get_record(&self, name: &str) -> Option<&InstalledPackage> {
+        self.packages.get(name)
+    }
+
+    /// Whether a record exists for `name` in any state (including
+    /// `ConfigFiles` — removed but not purged).
+    pub fn contains(&self, name: &str) -> bool {
+        self.packages.contains_key(name)
+    }
+
+    /// Conffiles `(path, md5)` for a package in any state.
+    pub fn conffiles(&self, name: &str) -> Option<&[(String, String)]> {
+        self.packages.get(name).map(|p| p.conffiles.as_slice())
     }
 
     /// List all installed package names.
@@ -212,6 +238,7 @@ impl StatusDb {
             provides,
             files: Vec::new(),
             md5sums: Vec::new(),
+            conffiles: parse_conffiles(control.get("Conffiles")),
             state: InstallState::Installed,
         })
     }
@@ -235,6 +262,64 @@ impl StatusDb {
         Ok(())
     }
 
+    /// Upgrade an installed (or config-files) package to the version
+    /// described by `control`, recording `payload` metadata.
+    ///
+    /// Conffile handling mirrors dpkg: when the shipped md5 changed, the
+    /// on-disk file is compared against the previously recorded md5. An
+    /// unmodified (or missing) conffile is replaced; a locally modified
+    /// one is kept and its path is returned in the `kept` list so the
+    /// caller can skip overwriting it during unpack.
+    ///
+    /// `root` is the filesystem root the package is installed under; pass
+    /// `/` for a real system or a staging dir. Dependency checks apply
+    /// like [`StatusDb::install`].
+    pub fn upgrade(
+        &mut self,
+        control: &Control,
+        payload: &[(String, Vec<u8>)],
+        root: &std::path::Path,
+    ) -> Result<Vec<String>, DbError> {
+        let mut record = Self::record_from_control(control)?;
+        let name = record.name.clone();
+        let old = self
+            .packages
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| DbError::NotInstalled(name.clone()))?;
+        for dep in record.depends.iter().chain(record.pre_depends.iter()) {
+            if !self.satisfies(dep) {
+                return Err(DbError::UnsatisfiedDependency(dep_display(dep)));
+            }
+        }
+        let mut kept = Vec::new();
+        for (path, new_md5) in &record.conffiles {
+            let old_md5 = old
+                .conffiles
+                .iter()
+                .find(|(p, _)| p == path)
+                .map(|(_, m)| m.as_str());
+            let adopt = match old_md5 {
+                Some(o) if o == new_md5 => true,
+                Some(o) => match std::fs::read(root.join(path.trim_start_matches('/'))) {
+                    Ok(data) => md5_hex(&data) == o,
+                    Err(_) => true, // missing conffile is recreated
+                },
+                None => true, // newly added conffile
+            };
+            if !adopt {
+                kept.push(path.clone());
+            }
+        }
+        record.files = payload.iter().map(|(p, _)| p.clone()).collect();
+        record.md5sums = payload
+            .iter()
+            .map(|(p, data)| (p.clone(), md5_hex(data)))
+            .collect();
+        self.packages.insert(name, record);
+        Ok(kept)
+    }
+
     /// Install without dependency verification (explicit administrator
     /// override, like `dpkg --force-depends`).
     pub fn force_install(&mut self, control: &Control) -> Result<(), DbError> {
@@ -246,8 +331,11 @@ impl StatusDb {
         Ok(())
     }
 
-    /// Remove a package. Refuses when another installed package hard-depends
-    /// on it, mirroring dpkg's reverse-dependency protection.
+    /// Remove a package (`dpkg -r` semantics): the record stays in the
+    /// database in `ConfigFiles` state with payload metadata cleared, and
+    /// its conffiles are preserved until [`StatusDb::purge`]. Refuses
+    /// when another installed package hard-depends on it, mirroring
+    /// dpkg's reverse-dependency protection.
     pub fn remove(&mut self, name: &str) -> Result<InstalledPackage, DbError> {
         if self.get(name).is_none() {
             return Err(DbError::NotInstalled(name.to_string()));
@@ -264,7 +352,11 @@ impl StatusDb {
                 }
             }
         }
-        Ok(self.packages.remove(name).expect("checked above"))
+        let pkg = self.packages.get_mut(name).expect("checked above");
+        pkg.state = InstallState::ConfigFiles;
+        pkg.files.clear();
+        pkg.md5sums.clear();
+        Ok(pkg.clone())
     }
 
     /// Record the payload files (and their MD5 checksums) installed by a
@@ -461,6 +553,7 @@ impl StatusDb {
                     .unwrap_or_default(),
                 files: Vec::new(),
                 md5sums: Vec::new(),
+                conffiles: parse_conffiles(stanza.get("Conffiles")),
                 state,
             };
             db.packages.insert(name, record);
@@ -569,6 +662,43 @@ impl StatusDb {
 fn md5_hex(data: &[u8]) -> String {
     use md5::Digest;
     format!("{:x}", md5::Md5::digest(data))
+}
+
+/// Parse a `Conffiles` control value into `(path, md5)` pairs.
+///
+/// The stanza parser unfolds continuation lines with single spaces, so
+/// the value arrives as `md5 path md5 path ...`. A 32-hex-digit token
+/// starts a new entry; remaining tokens (rejoined with spaces) form the
+/// path. Conffile paths cannot contain spaces per Debian policy, but
+/// rejoining keeps odd-but-possible paths intact.
+fn parse_conffiles(value: Option<&str>) -> Vec<(String, String)> {
+    let Some(v) = value else {
+        return Vec::new();
+    };
+    let tokens: Vec<&str> = v.split_whitespace().collect();
+    let is_md5 = |t: &str| t.len() == 32 && t.chars().all(|c| c.is_ascii_hexdigit());
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if !is_md5(tokens[i]) {
+            i += 1;
+            continue;
+        }
+        let md5 = tokens[i].to_string();
+        i += 1;
+        let mut path = String::new();
+        while i < tokens.len() && !is_md5(tokens[i]) {
+            if !path.is_empty() {
+                path.push(' ');
+            }
+            path.push_str(tokens[i]);
+            i += 1;
+        }
+        if !path.is_empty() {
+            out.push((path, md5));
+        }
+    }
+    out
 }
 
 /// Human-readable rendering of a dependency for error messages.
@@ -844,5 +974,131 @@ mod tests {
         let pos = |n: &str| order.iter().position(|o| o == n).unwrap();
         assert!(pos("liba") < pos("libb"));
         assert!(pos("libb") < pos("app"));
+    }
+
+    fn control_with_conffiles(pkg: &str, ver: &str, conf: &str) -> Control {
+        // `conf` lines are "md5 path" pairs emitted as Conffiles continuations.
+        let mut text = format!(
+            "Package: {pkg}\nVersion: {ver}\nArchitecture: amd64\nMaintainer: T <t@t>\nConffiles:\n"
+        );
+        for line in conf.lines() {
+            text.push(' ');
+            text.push_str(line);
+            text.push('\n');
+        }
+        text.push_str("Description: x\n");
+        Control::parse(&text).unwrap()
+    }
+
+    #[test]
+    fn conffiles_parsed_and_roundtripped() {
+        // Arrange
+        let md5 = "0123456789abcdef0123456789abcdef";
+        let ctl = control_with_conffiles("nginx", "1.0", &format!("{md5} /etc/nginx/nginx.conf"));
+        let mut db = StatusDb::new();
+        // Act
+        db.install(&ctl).unwrap();
+        let text = db.to_status();
+        let loaded = StatusDb::load_status(&text);
+        // Assert
+        let conf = loaded.conffiles("nginx").unwrap();
+        assert_eq!(conf.len(), 1);
+        assert_eq!(conf[0].0, "/etc/nginx/nginx.conf");
+        assert_eq!(conf[0].1, md5);
+        assert!(text.contains("Conffiles:"));
+    }
+
+    #[test]
+    fn remove_keeps_conffiles_as_config_files() {
+        // Arrange
+        let md5 = "0123456789abcdef0123456789abcdef";
+        let mut db = StatusDb::new();
+        db.install(&control_with_conffiles(
+            "nginx",
+            "1.0",
+            &format!("{md5} /etc/nginx/nginx.conf"),
+        ))
+        .unwrap();
+        // Act
+        db.remove("nginx").unwrap();
+        // Assert
+        assert!(db.get("nginx").is_none());
+        assert!(db.contains("nginx"));
+        assert_eq!(db.conffiles("nginx").unwrap().len(), 1);
+        assert_eq!(db.len(), 0);
+        // purge drops the record entirely
+        db.purge("nginx").unwrap();
+        assert!(!db.contains("nginx"));
+    }
+
+    #[test]
+    fn upgrade_keeps_locally_modified_conffile() {
+        // Arrange — install v1, place a *modified* conffile on disk, upgrade to v2
+        // whose package ships a different md5 for the same path.
+        let dir = std::env::temp_dir().join(format!("dpkg-conf-{}", std::process::id()));
+        let conf_path = dir.join("etc/app/app.conf");
+        std::fs::create_dir_all(conf_path.parent().unwrap()).unwrap();
+
+        let old_md5 = md5_hex(b"version 1\n");
+        let mut db = StatusDb::new();
+        db.install(&control_with_conffiles(
+            "app",
+            "1.0",
+            &format!("{old_md5} etc/app/app.conf"),
+        ))
+        .unwrap();
+        std::fs::write(&conf_path, b"user edited\n").unwrap();
+
+        let new_md5 = md5_hex(b"version 2\n");
+        let payload = vec![("etc/app/app.conf".to_string(), b"version 2\n".to_vec())];
+
+        // Act
+        let kept = db
+            .upgrade(
+                &control_with_conffiles("app", "2.0", &format!("{new_md5} etc/app/app.conf")),
+                &payload,
+                &dir,
+            )
+            .unwrap();
+
+        // Assert — user's version is kept, record updated to v2
+        assert_eq!(kept, vec!["etc/app/app.conf".to_string()]);
+        assert_eq!(db.get("app").unwrap().version.to_string(), "2.0");
+        assert_eq!(std::fs::read(&conf_path).unwrap(), b"user edited\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_adopts_conffile_when_unmodified() {
+        // Arrange — on-disk conffile matches the old shipped md5.
+        let dir = std::env::temp_dir().join(format!("dpkg-conf2-{}", std::process::id()));
+        let conf_path = dir.join("etc/app/app.conf");
+        std::fs::create_dir_all(conf_path.parent().unwrap()).unwrap();
+
+        let old_md5 = md5_hex(b"version 1\n");
+        let mut db = StatusDb::new();
+        db.install(&control_with_conffiles(
+            "app",
+            "1.0",
+            &format!("{old_md5} etc/app/app.conf"),
+        ))
+        .unwrap();
+        std::fs::write(&conf_path, b"version 1\n").unwrap();
+
+        let new_md5 = md5_hex(b"version 2\n");
+        let payload = vec![("etc/app/app.conf".to_string(), b"version 2\n".to_vec())];
+
+        // Act
+        let kept = db
+            .upgrade(
+                &control_with_conffiles("app", "2.0", &format!("{new_md5} etc/app/app.conf")),
+                &payload,
+                &dir,
+            )
+            .unwrap();
+
+        // Assert — unmodified conffile is adopted (empty kept list)
+        assert!(kept.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
