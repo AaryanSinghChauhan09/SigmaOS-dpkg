@@ -91,6 +91,78 @@ fn payload_path(p: &str) -> &str {
     p.trim_start_matches('/')
 }
 
+/// Maintainer scripts shipped in `control.tar` and persisted as
+/// `<pkg>.<name>` info files, mirroring `/var/lib/dpkg/info/`.
+const SCRIPT_NAMES: [&str; 4] = ["preinst", "postinst", "prerm", "postrm"];
+
+/// Run a maintainer script via `sh` with dpkg-style phase arguments.
+/// `cwd` is the install root (scripts operate relative to it).
+fn run_script(path: &Path, args: &[&str], cwd: &Path) -> Result<(), String> {
+    let status = std::process::Command::new("sh")
+        .arg(path)
+        .args(args)
+        .current_dir(cwd)
+        .status()
+        .map_err(|e| format!("cannot run {}: {e}", path.display()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{} exited with {status}", path.display()))
+    }
+}
+
+/// Write maintainer scripts extracted from `control.tar` into the info
+/// dir as `<pkg>.<script>`; scripts no longer shipped are removed.
+fn save_maintainer_scripts(
+    info_dir: &Path,
+    pkg: &str,
+    scripts: &std::collections::BTreeMap<String, (Vec<u8>, u32)>,
+) -> Result<(), String> {
+    for name in SCRIPT_NAMES {
+        let dest = info_dir.join(format!("{pkg}.{name}"));
+        match scripts.get(name) {
+            Some((data, _mode)) => {
+                std::fs::write(&dest, data)
+                    .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+            }
+            None => match std::fs::remove_file(&dest) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot remove {}: {e}", dest.display())),
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Delete `<pkg>.<script>` info files (missing files are OK).
+fn remove_maintainer_scripts(info_dir: &Path, pkg: &str) -> std::io::Result<()> {
+    for name in SCRIPT_NAMES {
+        let p = info_dir.join(format!("{pkg}.{name}"));
+        match std::fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Run `<info_dir>/<pkg>.<script> <phase-args>` if the script exists.
+fn maybe_run_script(
+    info_dir: &Path,
+    pkg: &str,
+    script: &str,
+    args: &[&str],
+    cwd: &Path,
+) -> Result<(), String> {
+    let path = info_dir.join(format!("{pkg}.{script}"));
+    if path.exists() {
+        run_script(&path, args, cwd)?;
+    }
+    Ok(())
+}
+
 /// Write one payload file beneath `root`, refusing traversal paths.
 fn unpack_file(root: &Path, path: &str, data: &[u8], mode: u32) -> Result<(), String> {
     if path.is_empty()
@@ -177,6 +249,48 @@ fn main() -> ExitCode {
                     .iter()
                     .map(|(p, d, _)| (p.clone(), d.clone()))
                     .collect();
+                // Maintainer scripts from control.tar, keyed by script name.
+                let control_files = match archive.control_payload() {
+                    Ok(c) => c,
+                    Err(e) => return fail(format!("{deb}: {e}")),
+                };
+                let scripts: std::collections::BTreeMap<String, (Vec<u8>, u32)> = control_files
+                    .into_iter()
+                    .filter(|(n, _, _)| SCRIPT_NAMES.contains(&n.as_str()))
+                    .map(|(n, d, m)| (n, (d, m)))
+                    .collect();
+                let old_version = db
+                    .get_record(&name)
+                    .map(|p| p.version.to_string())
+                    .unwrap_or_default();
+                let new_version = control.version().map(|v| v.to_string()).unwrap_or_default();
+                let upgrading = db.contains(&name) && !force;
+                // preinst runs before unpack; only under --root (staging).
+                if let Some(root) = &root {
+                    let (phase, args): (&str, Vec<String>) = if upgrading {
+                        (
+                            "preinst",
+                            vec!["upgrade".into(), old_version.clone(), new_version.clone()],
+                        )
+                    } else {
+                        ("preinst", vec!["configure".into(), old_version.clone()])
+                    };
+                    if let Some((data, _)) = scripts.get(phase) {
+                        let tmp = std::env::temp_dir().join(format!(
+                            "sigmaos-dpkg-{}-{name}-{phase}",
+                            std::process::id()
+                        ));
+                        if let Err(e) = std::fs::write(&tmp, data) {
+                            return fail(format!("cannot stage {phase}: {e}"));
+                        }
+                        let argrefs: Vec<&str> = args.iter().map(String::as_str).collect();
+                        if let Err(e) = run_script(&tmp, &argrefs, root) {
+                            let _ = std::fs::remove_file(&tmp);
+                            return fail(format!("{deb}: {e}"));
+                        }
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
                 let mut kept_conffiles: Vec<String> = Vec::new();
                 if db.contains(&name) {
                     if force {
@@ -221,6 +335,32 @@ fn main() -> ExitCode {
                 for k in &kept_conffiles {
                     println!("kept modified conffile {k}");
                 }
+                // postinst runs after unpack; persist scripts as info files.
+                if let Some(root) = &root {
+                    let args: Vec<String> = if upgrading {
+                        vec!["upgrade".into(), old_version.clone(), new_version.clone()]
+                    } else {
+                        vec!["configure".into(), old_version.clone()]
+                    };
+                    if let Some((data, _)) = scripts.get("postinst") {
+                        let tmp = std::env::temp_dir().join(format!(
+                            "sigmaos-dpkg-{}-{name}-postinst",
+                            std::process::id()
+                        ));
+                        if let Err(e) = std::fs::write(&tmp, data) {
+                            return fail(format!("cannot stage postinst: {e}"));
+                        }
+                        let argrefs: Vec<&str> = args.iter().map(String::as_str).collect();
+                        if let Err(e) = run_script(&tmp, &argrefs, root) {
+                            let _ = std::fs::remove_file(&tmp);
+                            return fail(format!("{deb}: {e}"));
+                        }
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+                if let Err(e) = save_maintainer_scripts(&info_dir(&path), &name, &scripts) {
+                    return fail(format!("{deb}: {e}"));
+                }
                 println!("installed {name} from {deb}");
             }
             if let Err(e) = save_db(&db, &path) {
@@ -241,6 +381,21 @@ fn main() -> ExitCode {
                     .conffiles(pkg)
                     .map(|c| c.iter().map(|(p, _)| payload_path(p).to_string()).collect())
                     .unwrap_or_default();
+                // Maintainer scripts run from the info dir copies persisted
+                // at install time (dpkg keeps them in /var/lib/dpkg/info).
+                let version = db
+                    .get_record(pkg)
+                    .map(|p| p.version.to_string())
+                    .unwrap_or_default();
+                let script_root = root.clone().unwrap_or_else(|| PathBuf::from("/"));
+                if let Some(root) = &root {
+                    let phase = if cmd == "purge" { "purge" } else { "remove" };
+                    if let Err(e) =
+                        maybe_run_script(&info_dir(&path), pkg, "prerm", &[phase, &version], root)
+                    {
+                        return fail(format!("{pkg}: {e}"));
+                    }
+                }
                 // Purge must also delete conffiles that remain after a
                 // prior `remove` (their payload list was already cleared).
                 let mut to_delete = payload_files.clone();
@@ -278,8 +433,28 @@ fn main() -> ExitCode {
                                 }
                             }
                         }
+                        if root.is_some() {
+                            let phase = if cmd == "purge" { "purge" } else { "remove" };
+                            if let Err(e) = maybe_run_script(
+                                &info_dir(&path),
+                                pkg,
+                                "postrm",
+                                &[phase, &version],
+                                &script_root,
+                            ) {
+                                return fail(format!("{pkg}: {e}"));
+                            }
+                        }
                         if let Err(e) = StatusDb::remove_info_files(&info_dir(&path), pkg) {
                             return fail(format!("cannot remove info files for {pkg}: {e}"));
+                        }
+                        // Maintainer scripts stay until purge: `dpkg -r`
+                        // keeps them so a later purge can run the purge
+                        // phase scripts.
+                        if cmd == "purge" {
+                            if let Err(e) = remove_maintainer_scripts(&info_dir(&path), pkg) {
+                                return fail(format!("cannot remove scripts for {pkg}: {e}"));
+                            }
                         }
                     }
                     Err(e) => return fail(format!("{pkg}: {e}")),

@@ -194,12 +194,20 @@ impl DebArchive {
     /// `data.tar.*`. Paths have the leading `./` stripped; mode is the
     /// POSIX permission bits from the tar header.
     pub fn data_payload(&self) -> Result<Vec<(String, Vec<u8>, u32)>, DebError> {
-        let name = self
-            .data_tar_name()
-            .ok_or(DebError::MissingMember("data.tar"))?;
-        let member = self
-            .member(name)
-            .ok_or(DebError::MissingMember("data.tar"))?;
+        self.tar_payload(self.data_tar_name())
+    }
+
+    /// Extract `(path, contents, mode)` triples for every regular file in
+    /// `control.tar.*` — the `control` stanza plus maintainer scripts
+    /// (`preinst`, `postinst`, `prerm`, `postrm`), triggers, and metadata.
+    pub fn control_payload(&self) -> Result<Vec<(String, Vec<u8>, u32)>, DebError> {
+        self.tar_payload(self.control_tar_name())
+    }
+
+    /// Shared tar member walker for `data.tar.*`/`control.tar.*`.
+    fn tar_payload(&self, tar_name: Option<&str>) -> Result<Vec<(String, Vec<u8>, u32)>, DebError> {
+        let name = tar_name.ok_or(DebError::MissingMember("tar"))?;
+        let member = self.member(name).ok_or(DebError::MissingMember("tar"))?;
         let tar_bytes = decompress(&member.data, name)?;
         let mut archive = tar::Archive::new(&tar_bytes[..]);
         let mut out = Vec::new();
