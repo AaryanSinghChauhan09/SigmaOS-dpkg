@@ -24,6 +24,8 @@ pub enum DbError {
     InvalidPackage(String),
     /// A dependency cycle was detected during ordering.
     DependencyCycle(Vec<String>),
+    /// The package is marked `Essential: yes` and removal requires --force.
+    EssentialProtected(String),
 }
 
 impl fmt::Display for DbError {
@@ -37,6 +39,12 @@ impl fmt::Display for DbError {
             }
             Self::InvalidPackage(p) => write!(f, "invalid package metadata: {p}"),
             Self::DependencyCycle(c) => write!(f, "dependency cycle detected: {}", c.join(" -> ")),
+            Self::EssentialProtected(p) => {
+                write!(
+                    f,
+                    "essential package cannot be removed without --force: {p}"
+                )
+            }
         }
     }
 }
@@ -71,6 +79,8 @@ pub struct InstalledPackage {
     /// from the `Conffiles` control field. These survive `remove` and are
     /// only deleted by `purge`.
     pub conffiles: Vec<(String, String)>,
+    /// `Essential: yes` packages cannot be removed without `--force`.
+    pub essential: bool,
     pub state: InstallState,
 }
 
@@ -89,6 +99,9 @@ impl InstalledPackage {
         out.push_str("Section: unknown\n");
         out.push_str("Installed-Size: 0\n");
         out.push_str(&format!("Architecture: {}\n", self.architecture));
+        if self.essential {
+            out.push_str("Essential: yes\n");
+        }
         if !self.version.to_string().is_empty() {
             out.push_str(&format!("Version: {}\n", self.version));
         }
@@ -239,6 +252,7 @@ impl StatusDb {
             files: Vec::new(),
             md5sums: Vec::new(),
             conffiles: parse_conffiles(control.get("Conffiles")),
+            essential: control.get("Essential") == Some("yes"),
             state: InstallState::Installed,
         })
     }
@@ -337,8 +351,21 @@ impl StatusDb {
     /// when another installed package hard-depends on it, mirroring
     /// dpkg's reverse-dependency protection.
     pub fn remove(&mut self, name: &str) -> Result<InstalledPackage, DbError> {
-        if self.get(name).is_none() {
-            return Err(DbError::NotInstalled(name.to_string()));
+        self.remove_with_force(name, false)
+    }
+
+    /// [`StatusDb::remove`] with an explicit `--force` override for
+    /// `Essential: yes` packages.
+    pub fn remove_with_force(
+        &mut self,
+        name: &str,
+        force: bool,
+    ) -> Result<InstalledPackage, DbError> {
+        let pkg = self
+            .get(name)
+            .ok_or_else(|| DbError::NotInstalled(name.to_string()))?;
+        if pkg.essential && !force {
+            return Err(DbError::EssentialProtected(name.to_string()));
         }
         let mut without = self.clone();
         without.packages.remove(name);
@@ -516,6 +543,18 @@ impl StatusDb {
 
     /// Purge all state for a package entirely.
     pub fn purge(&mut self, name: &str) -> Result<(), DbError> {
+        self.purge_with_force(name, false)
+    }
+
+    /// [`StatusDb::purge`] with an explicit `--force` override for
+    /// `Essential: yes` packages.
+    pub fn purge_with_force(&mut self, name: &str, force: bool) -> Result<(), DbError> {
+        let pkg = self
+            .get_record(name)
+            .ok_or_else(|| DbError::NotInstalled(name.to_string()))?;
+        if pkg.essential && !force {
+            return Err(DbError::EssentialProtected(name.to_string()));
+        }
         self.packages
             .remove(name)
             .map(|_| ())
@@ -554,6 +593,7 @@ impl StatusDb {
                 files: Vec::new(),
                 md5sums: Vec::new(),
                 conffiles: parse_conffiles(stanza.get("Conffiles")),
+                essential: stanza.get("Essential") == Some("yes"),
                 state,
             };
             db.packages.insert(name, record);
@@ -723,6 +763,48 @@ mod tests {
             if deps.is_empty() { String::new() } else { format!("Depends: {deps}\n") }
         );
         Control::parse(&text).unwrap()
+    }
+
+    fn essential_control(pkg: &str, ver: &str) -> Control {
+        let text = format!(
+            "Package: {pkg}\nVersion: {ver}\nArchitecture: amd64\nMaintainer: T <t@t>\nEssential: yes\nDescription: x\n"
+        );
+        Control::parse(&text).unwrap()
+    }
+
+    #[test]
+    fn essential_package_refuses_remove_unless_forced() {
+        // Arrange
+        let mut db = StatusDb::new();
+        db.install(&essential_control("base-files", "12.0"))
+            .unwrap();
+        // Act + Assert — plain remove/purge are refused
+        assert!(matches!(
+            db.remove("base-files"),
+            Err(DbError::EssentialProtected(_))
+        ));
+        assert!(matches!(
+            db.purge("base-files"),
+            Err(DbError::EssentialProtected(_))
+        ));
+        assert_eq!(db.len(), 1);
+        // Act + Assert — --force bypasses the protection
+        db.remove_with_force("base-files", true).unwrap();
+        db.purge_with_force("base-files", true).unwrap();
+        assert_eq!(db.len(), 0);
+    }
+
+    #[test]
+    fn essential_flag_roundtrips_through_status() {
+        // Arrange
+        let mut db = StatusDb::new();
+        db.install(&essential_control("systemd", "252")).unwrap();
+        // Act
+        let text = db.to_status();
+        let loaded = StatusDb::load_status(&text);
+        // Assert
+        assert!(loaded.get("systemd").unwrap().essential);
+        assert!(text.contains("Essential: yes"));
     }
 
     #[test]

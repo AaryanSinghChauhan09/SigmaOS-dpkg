@@ -231,7 +231,7 @@ fn main() -> ExitCode {
     if cmd == "install" || cmd == "remove" || cmd == "purge" || cmd == "alternatives" {
         while let Some(flag) = args.first().map(String::as_str) {
             match flag {
-                "--force" if cmd == "install" => {
+                "--force" if matches!(cmd.as_str(), "install" | "remove" | "purge") => {
                     force = true;
                     args.remove(0);
                 }
@@ -553,9 +553,9 @@ fn main() -> ExitCode {
                     }
                 }
                 let result = if cmd == "purge" {
-                    db.purge(pkg)
+                    db.purge_with_force(pkg, force)
                 } else {
-                    db.remove(pkg).map(|_| ())
+                    db.remove_with_force(pkg, force).map(|_| ())
                 };
                 match result {
                     Ok(()) => {
