@@ -8,6 +8,7 @@
 //!   files <pkg>           List payload files (dpkg -L)
 //!   md5sums <pkg>         Show recorded checksums
 //!   conffiles <pkg>       List configuration files
+//!   divert <args>         Manage path diversions (add/remove/list/truename)
 //!   verify <pkg>          Verify payload checksums (dpkg -V)
 //!   inspect <file.deb>    Dump a .deb control stanza
 //!   status-file           Print the status database path
@@ -24,7 +25,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use sigmaos_dpkg::{read_control, DebArchive, StatusDb};
+use sigmaos_dpkg::{read_control, DebArchive, Diversions, StatusDb};
 
 fn status_path() -> PathBuf {
     if let Ok(p) = env::var("SIGMAOS_DPKG_STATUS") {
@@ -48,6 +49,7 @@ fn usage() -> ! {
          \x20 files <pkg>\n\
          \x20 md5sums <pkg>\n\
          \x20 conffiles <pkg>\n\
+         \x20 divert add|remove|list|truename ...\n\
          \x20 verify <pkg>\n\
          \x20 inspect <file.deb>\n\
          \x20 status-file"
@@ -58,6 +60,16 @@ fn usage() -> ! {
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-dpkg: {msg}");
     ExitCode::FAILURE
+}
+
+/// Diversions file mirroring the status file's location:
+/// `<status-parent>/diversions` (for `/var/lib/dpkg/status` this yields
+/// the real `/var/lib/dpkg/diversions`).
+fn diversions_path(status_path: &Path) -> PathBuf {
+    status_path
+        .parent()
+        .map(|p| p.join("diversions"))
+        .unwrap_or_else(|| PathBuf::from("diversions"))
 }
 
 /// Info-file directory mirroring the status file's location:
@@ -228,6 +240,10 @@ fn main() -> ExitCode {
                 Ok(d) => d,
                 Err(e) => return fail(e),
             };
+            let diverts = match Diversions::load(&diversions_path(&path)) {
+                Ok(d) => d,
+                Err(e) => return fail(format!("cannot load diversions: {e}")),
+            };
             for deb in &args {
                 let bytes = match std::fs::read(deb) {
                     Ok(b) => b,
@@ -247,9 +263,21 @@ fn main() -> ExitCode {
                     Ok(p) => p,
                     Err(e) => return fail(format!("{deb}: {e}")),
                 };
-                let pairs: Vec<(String, Vec<u8>)> = payload
+                // Apply diversions: a payload path diverted for this
+                // package is recorded and unpacked under its diverted name.
+                let placed: Vec<(String, &str, &Vec<u8>, u32)> = payload
                     .iter()
-                    .map(|(p, d, _)| (p.clone(), d.clone()))
+                    .map(|(p, d, m)| {
+                        let eff = diverts
+                            .diverted_name(&format!("/{p}"), &name)
+                            .map(payload_path)
+                            .unwrap_or(p.as_str());
+                        (eff.to_string(), p.as_str(), d, *m)
+                    })
+                    .collect();
+                let pairs: Vec<(String, Vec<u8>)> = placed
+                    .iter()
+                    .map(|(p, _, d, _)| (p.clone(), (*d).clone()))
                     .collect();
                 // Maintainer scripts from control.tar, keyed by script name.
                 let control_files = match archive.control_payload() {
@@ -325,11 +353,11 @@ fn main() -> ExitCode {
                     }
                 }
                 if let Some(root) = &root {
-                    for (p, d, m) in &payload {
-                        if kept_conffiles.iter().any(|k| payload_path(k) == p) {
+                    for (eff, orig, d, m) in &placed {
+                        if kept_conffiles.iter().any(|k| payload_path(k) == *orig) {
                             continue;
                         }
-                        if let Err(e) = unpack_file(root, p, d, *m) {
+                        if let Err(e) = unpack_file(root, eff, d, *m) {
                             return fail(format!("{deb}: {e}"));
                         }
                     }
@@ -512,6 +540,87 @@ fn main() -> ExitCode {
                 None => return fail(format!("no {} data for package: {}", cmd, args[0])),
             }
         }
+        "divert" => {
+            let dpath = diversions_path(&path);
+            let mut divs = match Diversions::load(&dpath) {
+                Ok(d) => d,
+                Err(e) => return fail(format!("cannot load {}: {e}", dpath.display())),
+            };
+            let sub = args.first().map(String::as_str).unwrap_or("");
+            match sub {
+                "add" => {
+                    // divert add [--local|--package PKG] [--divert TO] <path>
+                    let mut owner: Option<String> = None;
+                    let mut divert_to: Option<String> = None;
+                    let mut positional: Vec<String> = Vec::new();
+                    let mut it = args[1..].iter();
+                    while let Some(a) = it.next() {
+                        match a.as_str() {
+                            "--local" => owner = Some("local".into()),
+                            "--package" => match it.next() {
+                                Some(p) => owner = Some(p.clone()),
+                                None => usage(),
+                            },
+                            "--divert" => match it.next() {
+                                Some(t) => divert_to = Some(t.clone()),
+                                None => usage(),
+                            },
+                            _ => positional.push(a.clone()),
+                        }
+                    }
+                    let Some(file) = positional.first() else {
+                        usage();
+                    };
+                    if !file.starts_with('/') {
+                        return fail(format!("diversion path must be absolute: {file}"));
+                    }
+                    let owner = match owner {
+                        Some(o) => o,
+                        None => return fail("specify --local or --package"),
+                    };
+                    let to = divert_to.unwrap_or_else(|| format!("{file}.distrib"));
+                    if let Err(e) = divs.add(file, &to, &owner) {
+                        return fail(e);
+                    }
+                    if let Err(e) = divs.save(&dpath) {
+                        return fail(format!("cannot save {}: {e}", dpath.display()));
+                    }
+                    println!("diverting {file} to {to} ({owner})");
+                }
+                "remove" => {
+                    if args.len() != 2 {
+                        usage();
+                    }
+                    match divs.remove(&args[1]) {
+                        Ok(_) => {
+                            if let Err(e) = divs.save(&dpath) {
+                                return fail(format!("cannot save {}: {e}", dpath.display()));
+                            }
+                            println!("removed diversion for {}", args[1]);
+                        }
+                        Err(e) => return fail(e),
+                    }
+                }
+                "list" => {
+                    let pat = args.get(1).map(String::as_str);
+                    for d in divs.iter() {
+                        if pat.is_none_or(|p| glob_match(p, &d.path)) {
+                            println!("{} -> {} ({})", d.path, d.divert_to, d.owner);
+                        }
+                    }
+                }
+                "truename" => {
+                    if args.len() != 2 {
+                        usage();
+                    }
+                    match divs.get(&args[1]) {
+                        Some(d) => println!("{}", d.divert_to),
+                        None => println!("{}", args[1]),
+                    }
+                }
+                _ => usage(),
+            }
+        }
         "verify" => {
             if args.len() != 1 {
                 usage();
@@ -558,4 +667,31 @@ fn main() -> ExitCode {
         _ => usage(),
     }
     ExitCode::SUCCESS
+}
+
+/// Minimal glob match supporting `*`/`?` wildcards (dpkg-divert --list).
+fn glob_match(pat: &str, s: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pat.chars().collect(), s.chars().collect());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut mark) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
