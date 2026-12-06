@@ -1,7 +1,7 @@
 //! sigmaos-dpkg — SigmaOS dpkg-compatible package tool.
 //!
 //! Commands:
-//!   install [--force] [--root DIR] <file.deb>...
+//!   install [--force] [--force-conf{keep,new,old,miss}] [--root DIR] <file.deb>...
 //!   remove|purge [--root DIR] <pkg>...
 //!   list
 //!   info <pkg>
@@ -44,7 +44,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: sigmaos-dpkg <command>\n\
          commands:\n\
-         \x20 install [--force] [--root DIR] <file.deb>...\n\
+         \x20 install [--force] [--force-conf{keep,new,old,miss}] [--root DIR] <file.deb>...\n\
          \x20 remove|purge [--root DIR] <pkg>...\n\
          \x20 list\n\
          \x20 info <pkg>\n\
