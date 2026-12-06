@@ -25,7 +25,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use sigmaos_dpkg::{read_control, DebArchive, Diversions, StatusDb};
+use sigmaos_dpkg::{read_control, AltMode, Alternatives, DebArchive, Diversions, StatusDb};
 
 fn status_path() -> PathBuf {
     if let Ok(p) = env::var("SIGMAOS_DPKG_STATUS") {
@@ -51,6 +51,7 @@ fn usage() -> ! {
          \x20 conffiles <pkg>\n\
          \x20 divert add|remove|list|truename ...\n\
          \x20 triggers\n\
+         \x20 alternatives install|remove|auto|manual|select|display|list ...\n\
          \x20 verify <pkg>\n\
          \x20 inspect <file.deb>\n\
          \x20 status-file"
@@ -79,6 +80,14 @@ fn triggers_dir(status_path: &Path) -> PathBuf {
         .parent()
         .map(|p| p.join("triggers"))
         .unwrap_or_else(|| PathBuf::from("triggers"))
+}
+
+/// `<status-parent>/alternatives`, mirroring `/var/lib/dpkg/alternatives`.
+fn alternatives_dir(status_path: &Path) -> PathBuf {
+    status_path
+        .parent()
+        .map(|p| p.join("alternatives"))
+        .unwrap_or_else(|| PathBuf::from("alternatives"))
 }
 
 /// Info-file directory mirroring the status file's location:
@@ -219,7 +228,7 @@ fn main() -> ExitCode {
     let cmd = args.remove(0);
     let mut force = false;
     let mut root: Option<PathBuf> = None;
-    if cmd == "install" || cmd == "remove" || cmd == "purge" {
+    if cmd == "install" || cmd == "remove" || cmd == "purge" || cmd == "alternatives" {
         while let Some(flag) = args.first().map(String::as_str) {
             match flag {
                 "--force" if cmd == "install" => {
@@ -818,6 +827,129 @@ fn main() -> ExitCode {
                     }
                 }
                 Err(e) => return fail(format!("cannot list file triggers: {e}")),
+            }
+        }
+        "alternatives" => {
+            let adir = alternatives_dir(&path);
+            // `--root DIR` may appear anywhere after the subcommand.
+            let mut vroot = root.clone().unwrap_or_else(|| PathBuf::from("/"));
+            let mut i = 0;
+            while i < args.len() {
+                if args[i] == "--root" {
+                    if i + 1 >= args.len() {
+                        usage();
+                    }
+                    vroot = PathBuf::from(&args[i + 1]);
+                    args.drain(i..=i + 1);
+                } else {
+                    i += 1;
+                }
+            }
+            let mut db = match Alternatives::load(&adir) {
+                Ok(d) => d,
+                Err(e) => return fail(format!("cannot load {}: {e}", adir.display())),
+            };
+            // Manual selections live in the /etc/alternatives symlinks,
+            // not the group files — restore them before dispatching.
+            db.sync_selections(&vroot.join("etc/alternatives"));
+            let sub = args.first().map(String::as_str).unwrap_or("");
+            let mut dirty = false;
+            match sub {
+                "install" => {
+                    // alternatives install <link> <name> <path> <priority>
+                    //     [--slave <link> <target>]...
+                    let mut slaves = Vec::new();
+                    let mut positional: Vec<String> = Vec::new();
+                    let mut it = args[1..].iter();
+                    while let Some(a) = it.next() {
+                        if a == "--slave" {
+                            match (it.next(), it.next()) {
+                                (Some(l), Some(t)) => slaves.push((l.clone(), t.clone())),
+                                _ => usage(),
+                            }
+                        } else {
+                            positional.push(a.clone());
+                        }
+                    }
+                    if positional.len() != 4 {
+                        usage();
+                    }
+                    let priority: u32 = match positional[3].parse() {
+                        Ok(p) => p,
+                        Err(_) => return fail(format!("invalid priority: {}", positional[3])),
+                    };
+                    if let Err(e) = db.install(&positional[0], &positional[2], priority, slaves) {
+                        return fail(e);
+                    }
+                    dirty = true;
+                }
+                "remove" => {
+                    if args.len() < 2 || args.len() > 3 {
+                        usage();
+                    }
+                    let path_arg = args.get(2).map(String::as_str);
+                    if let Err(e) = db.remove(&args[1], path_arg) {
+                        return fail(e);
+                    }
+                    dirty = true;
+                }
+                "auto" | "manual" => {
+                    if args.len() != 2 {
+                        usage();
+                    }
+                    let mode = if sub == "auto" {
+                        AltMode::Auto
+                    } else {
+                        AltMode::Manual
+                    };
+                    if let Err(e) = db.set_mode(&args[1], mode) {
+                        return fail(e);
+                    }
+                    dirty = true;
+                }
+                "select" => {
+                    if args.len() != 3 {
+                        usage();
+                    }
+                    if let Err(e) = db.select(&args[1], &args[2]) {
+                        return fail(e);
+                    }
+                    dirty = true;
+                }
+                "display" => {
+                    if args.len() != 2 {
+                        usage();
+                    }
+                    match db.get(&args[1]) {
+                        Some(e) => {
+                            println!("link group: {}", e.link);
+                            println!("mode: {}", e.mode.as_str());
+                            for c in &e.choices {
+                                let mark = if e.current.as_deref() == Some(c.path.as_str()) {
+                                    "*"
+                                } else {
+                                    " "
+                                };
+                                println!(" {mark} {:>5} {}", c.priority, c.path);
+                            }
+                            for s in &e.slaves {
+                                println!("  slave {} -> {}", s.link, s.target);
+                            }
+                        }
+                        None => return fail(format!("no alternatives for {}", args[1])),
+                    }
+                }
+                "list" => {
+                    for e in db.iter() {
+                        println!("{} -> {}", e.link, e.current.as_deref().unwrap_or("(none)"));
+                    }
+                }
+                _ => usage(),
+            }
+            if dirty {
+                if let Err(e) = db.apply(&adir, &vroot, None) {
+                    return fail(format!("cannot apply alternatives: {e}"));
+                }
             }
         }
         "status-file" => println!("{}", path.display()),
