@@ -18,7 +18,7 @@ pub mod triggers;
 pub use alternatives::{AltError, AltMode, Alternative, Alternatives, Choice, Slave};
 pub use build::{build_deb, BuildError, Compression, DebFile, DebSpec};
 pub use control::{Control, ControlError, DebianVersion, Dependency, Relation};
-pub use db::{DbError, InstallState, InstalledPackage, StatusDb};
+pub use db::{ConffilePolicy, DbError, InstallState, InstalledPackage, StatusDb, UpgradeOutcome};
 pub use deb::{read_control, DebArchive, DebError, DebMember};
 pub use diversions::{Diversion, DiversionError, Diversions};
 

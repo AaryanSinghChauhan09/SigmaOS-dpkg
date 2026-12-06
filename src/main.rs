@@ -25,7 +25,9 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use sigmaos_dpkg::{read_control, AltMode, Alternatives, DebArchive, Diversions, StatusDb};
+use sigmaos_dpkg::{
+    read_control, AltMode, Alternatives, ConffilePolicy, DebArchive, Diversions, StatusDb,
+};
 
 fn status_path() -> PathBuf {
     if let Ok(p) = env::var("SIGMAOS_DPKG_STATUS") {
@@ -227,6 +229,7 @@ fn main() -> ExitCode {
     }
     let cmd = args.remove(0);
     let mut force = false;
+    let mut conf_policy = ConffilePolicy::Keep;
     let mut root: Option<PathBuf> = None;
     if cmd == "install" || cmd == "remove" || cmd == "purge" || cmd == "alternatives" {
         while let Some(flag) = args.first().map(String::as_str) {
@@ -241,6 +244,22 @@ fn main() -> ExitCode {
                     }
                     root = Some(PathBuf::from(&args[1]));
                     args.drain(0..2);
+                }
+                "--force-confnew" if cmd == "install" => {
+                    conf_policy = ConffilePolicy::New;
+                    args.remove(0);
+                }
+                "--force-confold" if cmd == "install" => {
+                    conf_policy = ConffilePolicy::Old;
+                    args.remove(0);
+                }
+                "--force-confmiss" if cmd == "install" => {
+                    conf_policy = ConffilePolicy::Miss;
+                    args.remove(0);
+                }
+                "--force-confkeep" if cmd == "install" => {
+                    conf_policy = ConffilePolicy::Keep;
+                    args.remove(0);
                 }
                 _ => break,
             }
@@ -344,6 +363,7 @@ fn main() -> ExitCode {
                     }
                 }
                 let mut kept_conffiles: Vec<String> = Vec::new();
+                let mut suppressed: Vec<String> = Vec::new();
                 if db.contains(&name) {
                     if force {
                         // --force on an existing package: drop all state and
@@ -355,8 +375,11 @@ fn main() -> ExitCode {
                         // dpkg -i semantics: upgrade in place, preserving
                         // locally modified conffiles.
                         let up_root = root.clone().unwrap_or_else(|| PathBuf::from("/"));
-                        match db.upgrade(&control, &pairs, &up_root) {
-                            Ok(kept) => kept_conffiles = kept,
+                        match db.upgrade_with_policy(&control, &pairs, &up_root, conf_policy) {
+                            Ok(outcome) => {
+                                kept_conffiles = outcome.kept;
+                                suppressed = outcome.suppressed;
+                            }
                             Err(e) => return fail(format!("{deb}: {e}")),
                         }
                     }
@@ -376,7 +399,9 @@ fn main() -> ExitCode {
                 }
                 if let Some(root) = &root {
                     for (eff, orig, d, m) in &placed {
-                        if kept_conffiles.iter().any(|k| payload_path(k) == *orig) {
+                        if kept_conffiles.iter().any(|k| payload_path(k) == *orig)
+                            || suppressed.iter().any(|k| payload_path(k) == *orig)
+                        {
                             continue;
                         }
                         if let Err(e) = unpack_file(root, eff, d, *m) {
@@ -386,6 +411,9 @@ fn main() -> ExitCode {
                 }
                 for k in &kept_conffiles {
                     println!("kept modified conffile {k}");
+                }
+                for k in &suppressed {
+                    println!("conffile {k} left missing (--force-confmiss)");
                 }
                 // postinst runs after unpack; persist scripts as info files.
                 if let Some(root) = &root {

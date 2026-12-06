@@ -143,6 +143,42 @@ pub struct StatusDb {
     packages: BTreeMap<String, InstalledPackage>,
 }
 
+/// Policy for resolving conffile changes during upgrade, mirroring
+/// dpkg's `--force-conf*` options. The default ([`ConffilePolicy::Keep`])
+/// preserves locally modified conffiles, equivalent to answering "keep
+/// the local version" at dpkg's conffile prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ConffilePolicy {
+    /// Keep the locally modified version (default; non-interactive
+    /// equivalent of answering "N" at the conffile prompt).
+    #[default]
+    Keep,
+    /// Always install the new version from the package
+    /// (`--force-confnew`).
+    New,
+    /// Always keep the old version (`--force-confold`); identical to
+    /// `Keep` in non-interactive operation since only locally modified
+    /// conffiles can conflict.
+    Old,
+    /// Leave missing conffiles missing instead of recreating them
+    /// (`--force-confmiss`).
+    Miss,
+}
+
+/// Result of [`StatusDb::upgrade_with_policy`]: `kept` paths must not
+/// be overwritten during unpack; `suppressed` paths (missing conffiles
+/// under [`ConffilePolicy::Miss`]) are additionally dropped from the
+/// package's file metadata so they are not written or verified.
+#[derive(Debug, Clone, Default)]
+pub struct UpgradeOutcome {
+    /// Conffiles preserved because the on-disk copy was locally
+    /// modified (or kept by policy).
+    pub kept: Vec<String>,
+    /// Payload paths suppressed entirely (missing conffiles under
+    /// `ConffilePolicy::Miss`).
+    pub suppressed: Vec<String>,
+}
+
 impl StatusDb {
     pub fn new() -> Self {
         Self::default()
@@ -294,6 +330,18 @@ impl StatusDb {
         payload: &[(String, Vec<u8>)],
         root: &std::path::Path,
     ) -> Result<Vec<String>, DbError> {
+        self.upgrade_with_policy(control, payload, root, ConffilePolicy::Keep)
+            .map(|o| o.kept)
+    }
+
+    /// [`StatusDb::upgrade`] with an explicit [`ConffilePolicy`].
+    pub fn upgrade_with_policy(
+        &mut self,
+        control: &Control,
+        payload: &[(String, Vec<u8>)],
+        root: &std::path::Path,
+        policy: ConffilePolicy,
+    ) -> Result<UpgradeOutcome, DbError> {
         let mut record = Self::record_from_control(control)?;
         let name = record.name.clone();
         let old = self
@@ -307,31 +355,51 @@ impl StatusDb {
             }
         }
         let mut kept = Vec::new();
+        let mut suppressed = Vec::new();
         for (path, new_md5) in &record.conffiles {
             let old_md5 = old
                 .conffiles
                 .iter()
                 .find(|(p, _)| p == path)
                 .map(|(_, m)| m.as_str());
-            let adopt = match old_md5 {
-                Some(o) if o == new_md5 => true,
-                Some(o) => match std::fs::read(root.join(path.trim_start_matches('/'))) {
-                    Ok(data) => md5_hex(&data) == o,
-                    Err(_) => true, // missing conffile is recreated
+            let on_disk = std::fs::read(root.join(path.trim_start_matches('/')));
+            let adopt = match policy {
+                ConffilePolicy::New => true,
+                ConffilePolicy::Miss if on_disk.is_err() => {
+                    // A missing conffile stays missing and is dropped from
+                    // the package's file metadata entirely.
+                    suppressed.push(path.clone());
+                    continue;
+                }
+                ConffilePolicy::Miss => true,
+                ConffilePolicy::Keep | ConffilePolicy::Old => match old_md5 {
+                    Some(o) if o == new_md5 => true,
+                    Some(o) => match on_disk {
+                        Ok(data) => md5_hex(&data) == o,
+                        Err(_) => true, // missing conffile is recreated
+                    },
+                    None => true, // newly added conffile
                 },
-                None => true, // newly added conffile
             };
             if !adopt {
                 kept.push(path.clone());
             }
         }
-        record.files = payload.iter().map(|(p, _)| p.clone()).collect();
+        if !suppressed.is_empty() {
+            record.conffiles.retain(|(p, _)| !suppressed.contains(p));
+        }
+        record.files = payload
+            .iter()
+            .filter(|(p, _)| !suppressed.contains(p))
+            .map(|(p, _)| p.clone())
+            .collect();
         record.md5sums = payload
             .iter()
+            .filter(|(p, _)| !suppressed.contains(p))
             .map(|(p, data)| (p.clone(), md5_hex(data)))
             .collect();
         self.packages.insert(name, record);
-        Ok(kept)
+        Ok(UpgradeOutcome { kept, suppressed })
     }
 
     /// Install without dependency verification (explicit administrator
@@ -1181,6 +1249,73 @@ mod tests {
 
         // Assert — unmodified conffile is adopted (empty kept list)
         assert!(kept.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confnew_policy_overwrites_modified_conffile() {
+        // Arrange — same setup as the keep-policy test.
+        let dir = std::env::temp_dir().join(format!("dpkg-confnew-{}", std::process::id()));
+        let conf_path = dir.join("etc/app/app.conf");
+        std::fs::create_dir_all(conf_path.parent().unwrap()).unwrap();
+
+        let old_md5 = md5_hex(b"version 1\n");
+        let mut db = StatusDb::new();
+        db.install(&control_with_conffiles(
+            "app",
+            "1.0",
+            &format!("{old_md5} etc/app/app.conf"),
+        ))
+        .unwrap();
+        std::fs::write(&conf_path, b"user edited\n").unwrap();
+
+        let new_md5 = md5_hex(b"version 2\n");
+        let payload = vec![("etc/app/app.conf".to_string(), b"version 2\n".to_vec())];
+        let control2 = control_with_conffiles("app", "2.0", &format!("{new_md5} etc/app/app.conf"));
+
+        // Act
+        let outcome = db
+            .upgrade_with_policy(&control2, &payload, &dir, ConffilePolicy::New)
+            .unwrap();
+
+        // Assert — nothing kept; unpack may overwrite
+        assert!(outcome.kept.is_empty());
+        assert!(outcome.suppressed.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confmiss_policy_suppresses_missing_conffile() {
+        // Arrange — conffile recorded but absent on disk.
+        let dir = std::env::temp_dir().join(format!("dpkg-confmiss-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let old_md5 = md5_hex(b"version 1\n");
+        let mut db = StatusDb::new();
+        db.install(&control_with_conffiles(
+            "app",
+            "1.0",
+            &format!("{old_md5} etc/app/app.conf"),
+        ))
+        .unwrap();
+        // Note: no etc/app/app.conf written — it is missing.
+
+        let new_md5 = md5_hex(b"version 2\n");
+        let payload = vec![("etc/app/app.conf".to_string(), b"version 2\n".to_vec())];
+        let control2 = control_with_conffiles("app", "2.0", &format!("{new_md5} etc/app/app.conf"));
+
+        // Act
+        let outcome = db
+            .upgrade_with_policy(&control2, &payload, &dir, ConffilePolicy::Miss)
+            .unwrap();
+
+        // Assert — suppressed: not kept, dropped from metadata
+        assert_eq!(outcome.suppressed, vec!["etc/app/app.conf".to_string()]);
+        assert!(outcome.kept.is_empty());
+        let pkg = db.get("app").unwrap();
+        assert!(pkg.conffiles.is_empty());
+        assert!(!pkg.files.contains(&"etc/app/app.conf".to_string()));
+        assert!(!pkg.md5sums.iter().any(|(p, _)| p == "etc/app/app.conf"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
