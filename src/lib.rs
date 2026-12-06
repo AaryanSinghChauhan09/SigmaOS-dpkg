@@ -12,6 +12,7 @@ pub mod control;
 pub mod db;
 pub mod deb;
 pub mod diversions;
+pub mod triggers;
 
 pub use build::{build_deb, BuildError, Compression, DebFile, DebSpec};
 pub use control::{Control, ControlError, DebianVersion, Dependency, Relation};

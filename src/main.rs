@@ -50,6 +50,7 @@ fn usage() -> ! {
          \x20 md5sums <pkg>\n\
          \x20 conffiles <pkg>\n\
          \x20 divert add|remove|list|truename ...\n\
+         \x20 triggers\n\
          \x20 verify <pkg>\n\
          \x20 inspect <file.deb>\n\
          \x20 status-file"
@@ -70,6 +71,14 @@ fn diversions_path(status_path: &Path) -> PathBuf {
         .parent()
         .map(|p| p.join("diversions"))
         .unwrap_or_else(|| PathBuf::from("diversions"))
+}
+
+/// `<status-parent>/triggers`, mirroring `/var/lib/dpkg/triggers`.
+fn triggers_dir(status_path: &Path) -> PathBuf {
+    status_path
+        .parent()
+        .map(|p| p.join("triggers"))
+        .unwrap_or_else(|| PathBuf::from("triggers"))
 }
 
 /// Info-file directory mirroring the status file's location:
@@ -228,7 +237,7 @@ fn main() -> ExitCode {
             }
         }
     }
-    if args.is_empty() && cmd != "list" && cmd != "status-file" {
+    if args.is_empty() && !matches!(cmd.as_str(), "list" | "status-file" | "triggers") {
         usage();
     }
 
@@ -279,11 +288,15 @@ fn main() -> ExitCode {
                     .iter()
                     .map(|(p, _, d, _)| (p.clone(), (*d).clone()))
                     .collect();
-                // Maintainer scripts from control.tar, keyed by script name.
+                // Maintainer scripts and the triggers file from control.tar.
                 let control_files = match archive.control_payload() {
                     Ok(c) => c,
                     Err(e) => return fail(format!("{deb}: {e}")),
                 };
+                let triggers_text = control_files
+                    .iter()
+                    .find(|(n, _, _)| n == "triggers")
+                    .map(|(_, d, _)| String::from_utf8_lossy(d).into_owned());
                 let scripts: std::collections::BTreeMap<String, (Vec<u8>, u32)> = control_files
                     .into_iter()
                     .filter(|(n, _, _)| SCRIPT_NAMES.contains(&n.as_str()))
@@ -388,6 +401,100 @@ fn main() -> ExitCode {
                         let _ = std::fs::remove_file(&tmp);
                     }
                 }
+                // Record this package's trigger interests and collect the
+                // explicit triggers it activates plus file triggers matched
+                // by its payload paths.
+                let tdir = triggers_dir(&path);
+                let mut fired: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                if let Some(text) = &triggers_text {
+                    match sigmaos_dpkg::triggers::parse_triggers(text) {
+                        Ok(directives) => {
+                            for d in &directives {
+                                let res = if d.activate {
+                                    fired.insert(d.name.clone());
+                                    Ok(())
+                                } else if d.name.starts_with('/') {
+                                    sigmaos_dpkg::triggers::add_file_interest(
+                                        &tdir, &d.name, &name, d.noawait,
+                                    )
+                                } else {
+                                    sigmaos_dpkg::triggers::add_interest(
+                                        &tdir, &d.name, &name, d.noawait,
+                                    )
+                                };
+                                if let Err(e) = res {
+                                    return fail(format!("{deb}: {e}"));
+                                }
+                            }
+                        }
+                        Err(e) => return fail(format!("{deb}: {e}")),
+                    }
+                }
+                for (eff, _, _, _) in &placed {
+                    match sigmaos_dpkg::triggers::file_trigger_names(&tdir, eff) {
+                        Ok(names) => fired.extend(names),
+                        Err(e) => return fail(format!("{deb}: {e}")),
+                    }
+                }
+                // Fire triggers: run each interested package's postinst as
+                // `postinst triggered <name> <activating-pkg>`, then clear.
+                // Script execution requires --root like other maintainer
+                // scripts; without it triggers stay pending.
+                if let Some(root) = &root {
+                    for t in &fired {
+                        let interested = if t.starts_with('/') {
+                            sigmaos_dpkg::triggers::file_interested(&tdir, t)
+                        } else {
+                            sigmaos_dpkg::triggers::interested(&tdir, t)
+                        };
+                        let pkgs = match interested {
+                            Ok(p) => p,
+                            Err(e) => return fail(format!("{deb}: {e}")),
+                        };
+                        for (pkg, _) in pkgs {
+                            if pkg == name {
+                                continue;
+                            }
+                            if let Err(e) = maybe_run_script(
+                                &info_dir(&path),
+                                &pkg,
+                                "postinst",
+                                &["triggered", t, &name],
+                                root,
+                            ) {
+                                return fail(format!("{pkg}: {e}"));
+                            }
+                        }
+                        let clear_res = if t.starts_with('/') {
+                            sigmaos_dpkg::triggers::clear_file_interest(&tdir, t)
+                        } else {
+                            sigmaos_dpkg::triggers::clear(&tdir, t)
+                        };
+                        if let Err(e) = clear_res {
+                            return fail(format!("{deb}: {e}"));
+                        }
+                    }
+                }
+                // Persist the package's triggers file as an info file.
+                let trig_info = info_dir(&path).join(format!("{name}.triggers"));
+                if let Err(e) = std::fs::create_dir_all(info_dir(&path)) {
+                    return fail(format!("cannot create info dir: {e}"));
+                }
+                match &triggers_text {
+                    Some(text) => {
+                        if let Err(e) = std::fs::write(&trig_info, text) {
+                            return fail(format!("cannot write {}: {e}", trig_info.display()));
+                        }
+                    }
+                    None => match std::fs::remove_file(&trig_info) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return fail(format!("cannot remove {}: {e}", trig_info.display()));
+                        }
+                    },
+                }
                 if let Err(e) = save_maintainer_scripts(&info_dir(&path), &name, &scripts) {
                     return fail(format!("{deb}: {e}"));
                 }
@@ -477,6 +584,21 @@ fn main() -> ExitCode {
                         }
                         if let Err(e) = StatusDb::remove_info_files(&info_dir(&path), pkg) {
                             return fail(format!("cannot remove info files for {pkg}: {e}"));
+                        }
+                        // Drop the package's trigger interests and its
+                        // recorded triggers file.
+                        if let Err(e) =
+                            sigmaos_dpkg::triggers::remove_pkg(&triggers_dir(&path), pkg)
+                        {
+                            return fail(format!("cannot clean triggers for {pkg}: {e}"));
+                        }
+                        let trig_info = info_dir(&path).join(format!("{pkg}.triggers"));
+                        match std::fs::remove_file(&trig_info) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                return fail(format!("cannot remove {}: {e}", trig_info.display()));
+                            }
                         }
                         // Maintainer scripts stay until purge: `dpkg -r`
                         // keeps them so a later purge can run the purge
@@ -661,6 +783,41 @@ fn main() -> ExitCode {
                     }
                 }
                 Err(e) => return fail(format!("{}: {e}", args[0])),
+            }
+        }
+        "triggers" => {
+            let tdir = triggers_dir(&path);
+            let mut names = match sigmaos_dpkg::triggers::pending_names(&tdir) {
+                Ok(n) => n,
+                Err(e) => return fail(format!("cannot list triggers: {e}")),
+            };
+            names.sort();
+            for name in names {
+                match sigmaos_dpkg::triggers::interested(&tdir, &name) {
+                    Ok(pkgs) => {
+                        let list: Vec<String> = pkgs
+                            .iter()
+                            .map(|(p, na)| {
+                                if *na {
+                                    format!("{p}/noawait")
+                                } else {
+                                    p.clone()
+                                }
+                            })
+                            .collect();
+                        println!("{name}: {}", list.join(" "));
+                    }
+                    Err(e) => return fail(format!("trigger {name}: {e}")),
+                }
+            }
+            match sigmaos_dpkg::triggers::file_interests(&tdir) {
+                Ok(entries) => {
+                    for (watch, pkg, na) in entries {
+                        let suffix = if na { "/noawait" } else { "" };
+                        println!("file {watch}: {pkg}{suffix}");
+                    }
+                }
+                Err(e) => return fail(format!("cannot list file triggers: {e}")),
             }
         }
         "status-file" => println!("{}", path.display()),
