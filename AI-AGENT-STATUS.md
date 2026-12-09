@@ -8,11 +8,11 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-dpkg
 - **Description:** (no description)
-- **Implementation:** Rust crate — 9 source file(s), ~5164 LOC
+- **Implementation:** Rust crate — 9 source file(s), ~5166 LOC
 - **Language:** rust · **Maturity:** unknown
 - **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** docs: per-family Debian convention rules in agent status (2026-12-09)
-- **Working tree:** 1 uncommitted change(s)
+- **Last commit:** dpkg: fix DebianVersion revision-vs-absent ordering (2026-12-09)
+- **Working tree:** clean
 
 ## Connection status
 
