@@ -191,11 +191,13 @@ impl Ord for DebianVersion {
         self.epoch
             .cmp(&other.epoch)
             .then_with(|| compare_upstream(&self.upstream, &other.upstream))
-            .then_with(|| match (&self.revision, &other.revision) {
-                (None, None) => Ordering::Equal,
-                (None, Some(_)) => Ordering::Less,
-                (Some(_), None) => Ordering::Greater,
-                (Some(a), Some(b)) => compare_upstream(a, b),
+            .then_with(|| {
+                // Absent revision compares as "" with leading zeros
+                // stripped — dpkg gives '1.0-0'=='1.0',
+                // '1.0-0~x'<'1.0', '1.0-0a'>'1.0'.
+                let ra = self.revision.as_deref().unwrap_or("");
+                let rb = other.revision.as_deref().unwrap_or("");
+                compare_upstream(ra.trim_start_matches('0'), rb.trim_start_matches('0'))
             })
     }
 }
