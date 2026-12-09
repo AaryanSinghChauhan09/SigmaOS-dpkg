@@ -8,10 +8,10 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-dpkg
 - **Description:** (no description)
-- **Implementation:** Rust crate — 9 source file(s), ~5148 LOC
+- **Implementation:** Rust crate — 9 source file(s), ~5164 LOC
 - **Language:** rust · **Maturity:** unknown
 - **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** docs: add AI-AGENT-STATUS.md (generated component status + agent rules) (16 minutes ago)
+- **Last commit:** dpkg: fix verrevcmp punctuation ordering in version compare (2 hours ago)
 - **Working tree:** clean
 
 ## Connection status
