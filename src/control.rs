@@ -94,6 +94,17 @@ impl fmt::Display for DebianVersion {
     }
 }
 
+/// Order value for a non-digit, non-'~' byte per dpkg verrevcmp:
+/// letters keep their byte value; all other characters sort after
+/// letters (c + UCHAR_MAX + 1).
+fn deb_char_order(c: u8) -> i32 {
+    if c.is_ascii_alphabetic() {
+        c as i32
+    } else {
+        c as i32 + 256
+    }
+}
+
 /// Compare two upstream-version strings per Debian policy (§5.6.12):
 /// `~` sorts before everything (including end-of-string), digits compare
 /// numerically and sort before non-digits, non-digit runs compare bytewise.
@@ -157,11 +168,13 @@ fn compare_upstream(a: &str, b: &str) -> Ordering {
                 };
             }
             (false, false) => {
+                // deb-version(7): letters sort by byte value, other
+                // punctuation sorts AFTER letters (order = c + 256)
                 let ord = match (ac == b'~', bc == b'~') {
                     (true, true) => Ordering::Equal,
                     (true, false) => Ordering::Less,
                     (false, true) => Ordering::Greater,
-                    (false, false) => ac.cmp(&bc),
+                    (false, false) => deb_char_order(ac).cmp(&deb_char_order(bc)),
                 };
                 if ord != Ordering::Equal {
                     return ord;
@@ -493,6 +506,9 @@ mod tests {
             ("1.0-1", "1.0", Ordering::Greater),
             ("1:1.0", "2.0", Ordering::Greater),
             ("0:1.0", "1:0.1", Ordering::Less),
+            // punctuation sorts after letters per verrevcmp order()
+            ("1.0+dfsg", "1.0a", Ordering::Greater),
+            ("1.0_a", "1.0z", Ordering::Greater),
         ];
         for (a, b, expected) in cases {
             // Act & Assert
