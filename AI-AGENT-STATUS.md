@@ -8,10 +8,10 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-dpkg
 - **Description:** (no description)
-- **Implementation:** Rust crate — 9 source file(s), ~5166 LOC
+- **Implementation:** Rust crate — 9 source file(s), ~5249 LOC
 - **Language:** rust · **Maturity:** unknown
 - **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** dpkg: fix DebianVersion revision-vs-absent ordering (2026-12-09)
+- **Last commit:** feat(deb): expose decompressed control/data tar member APIs with tests (2026-12-14)
 - **Working tree:** clean
 
 ## Connection status
