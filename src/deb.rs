@@ -168,6 +168,33 @@ impl DebArchive {
             .find(|n| n.starts_with("data.tar"))
     }
 
+    /// Decompress an `ar` member's payload to raw tar bytes, selected by
+    /// member name (e.g. the value of [`Self::control_tar_name`] or
+    /// [`Self::data_tar_name`]). Other members are decompressed by suffix
+    /// too (`debian-binary` passes through unchanged only when named `*.tar`).
+    pub fn member_tar_bytes(&self, member_name: &str) -> Result<Vec<u8>, DebError> {
+        let member = self
+            .member(member_name)
+            .ok_or(DebError::MissingMember("member"))?;
+        decompress(&member.data, member_name)
+    }
+
+    /// Decompressed `control.tar.*` bytes (full tar stream, all entry types).
+    pub fn control_tar_bytes(&self) -> Result<Vec<u8>, DebError> {
+        let name = self
+            .control_tar_name()
+            .ok_or(DebError::MissingMember("control.tar"))?;
+        self.member_tar_bytes(name)
+    }
+
+    /// Decompressed `data.tar.*` bytes (full tar stream, all entry types).
+    pub fn data_tar_bytes(&self) -> Result<Vec<u8>, DebError> {
+        let name = self
+            .data_tar_name()
+            .ok_or(DebError::MissingMember("data.tar"))?;
+        self.member_tar_bytes(name)
+    }
+
     /// Decompress the control tarball and return the parsed `control` stanza.
     pub fn control(&self) -> Result<Control, DebError> {
         let name = self
@@ -366,6 +393,62 @@ mod tests {
         assert!(matches!(
             DebArchive::parse(b"not a deb"),
             Err(DebError::NotArArchive)
+        ));
+    }
+
+    #[test]
+    fn control_tar_bytes_returns_decompressed_tar() {
+        // Arrange
+        let archive = DebArchive::parse(&sample_deb()).unwrap();
+
+        // Act
+        let tar = archive.control_tar_bytes().unwrap();
+
+        // Assert — full tar stream containing the control stanza file
+        let text = extract_tar_member(&tar, "control").unwrap();
+        assert!(text.contains("Package: hello"));
+    }
+
+    #[test]
+    fn data_tar_bytes_returns_decompressed_tar() {
+        // Arrange
+        let archive = DebArchive::parse(&sample_deb()).unwrap();
+
+        // Act
+        let tar = archive.data_tar_bytes().unwrap();
+
+        // Assert
+        assert_eq!(archive.data_files().unwrap(), vec!["usr/bin/hello"]);
+        let _ = tar; // data.tar was stored uncompressed; bytes are the tar itself
+        assert!(tar.len() > 512);
+    }
+
+    #[test]
+    fn member_tar_bytes_selects_by_name() {
+        // Arrange
+        let archive = DebArchive::parse(&sample_deb()).unwrap();
+
+        // Act
+        let tar = archive.member_tar_bytes("data.tar").unwrap();
+
+        // Assert
+        assert!(tar.len() > 512);
+    }
+
+    #[test]
+    fn member_tar_bytes_rejects_unknown_and_unsupported() {
+        // Arrange
+        let archive = DebArchive::parse(&sample_deb()).unwrap();
+
+        // Act & Assert — unknown member
+        assert!(matches!(
+            archive.member_tar_bytes("nope.tar"),
+            Err(DebError::MissingMember(_))
+        ));
+        // debian-binary has no compression suffix → unsupported
+        assert!(matches!(
+            archive.member_tar_bytes("debian-binary"),
+            Err(DebError::UnsupportedCompression(_))
         ));
     }
 
