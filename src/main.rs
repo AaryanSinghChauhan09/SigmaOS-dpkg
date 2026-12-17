@@ -21,6 +21,9 @@
 //! an already-present package performs an upgrade with dpkg-style
 //! conffile handling: locally modified conffiles are kept.
 
+#![forbid(unsafe_code)]
+#![deny(clippy::all)]
+
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
