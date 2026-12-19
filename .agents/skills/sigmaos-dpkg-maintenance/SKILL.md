@@ -1,6 +1,6 @@
 ---
 name: sigmaos-dpkg-maintenance
-description: Maintain SigmaOS-dpkg (system): Maintain SigmaOS-dpkg implementation, tests, security, and SigmaOS fleet parity.
+description: "Maintain SigmaOS-dpkg (system): Maintain SigmaOS-dpkg implementation, tests, security, and SigmaOS fleet parity."
 ---
 
 # SigmaOS-dpkg Maintenance & Parity Skill
