@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** GitHub description is a placeholder; component scope remains unclassified.
+- **Description:** DPKG database, control file parsing, .deb archive handling, and package transaction execution.
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-dpkg` · Version `0.2.0` · Kind `package_manager` · Category `Package Management`
 - **Declared Maturity:** `Unspecified` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
