@@ -8,7 +8,7 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-dpkg
 - **Description:** `dpkg`-compatible Debian package manager core for SigmaOS — `.deb` ar
-- **Implementation:** Rust crate — 9 source file(s), ~5252 LOC
+- **Implementation:** Rust — 12 source file(s), ~5370 LOC + 1 shell script(s), ~77 LOC
 - **Language:** rust · **Maturity:** unknown
 - **Tests:** `tests/` present · **CI workflows:** 1
 - **Last commit:** docs: replace placeholder descriptions with real component descriptions (2026-12-20)
