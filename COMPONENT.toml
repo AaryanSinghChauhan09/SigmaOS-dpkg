@@ -7,3 +7,6 @@ tier = 3
 owner = "SigmaOS Team"
 purpose = "DPKG database, control file parsing, .deb archive handling, and package transaction execution"
 dependencies = ["flate2", "tar", "xz2", "zstd"]
+
+[maturity]
+status = "implemented"
