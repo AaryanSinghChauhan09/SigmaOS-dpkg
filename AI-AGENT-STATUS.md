@@ -7,17 +7,17 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 ## Current working status
 
 - **Component:** SigmaOS-dpkg
-- **Description:** (no description)
+- **Description:** `dpkg`-compatible Debian package manager core for SigmaOS — `.deb` ar
 - **Implementation:** Rust crate — 9 source file(s), ~5252 LOC
 - **Language:** rust · **Maturity:** unknown
 - **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** docs: real README + wiki for dpkg core (was placeholder) (2026-12-20)
+- **Last commit:** docs: replace placeholder descriptions with real component descriptions (2026-12-20)
 - **Working tree:** clean
 
 ## Connection status
 
 - **Origin:** https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg.git
-- **Unpushed commits:** 1
+- **Unpushed commits:** 0
 - **Registry:** declared in COMPONENTS.toml
 - **Interconnect:** `tools-sigmaos.sh` present
 - **Provides:** —
