@@ -8,8 +8,8 @@
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-dpkg` · Version `0.2.0` · Kind `package_manager` · Category `Package Management`
 - **Declared Maturity:** `Unspecified` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
-- **Test Evidence:** Not recorded in COMPONENT.toml
-- **Next Milestone:** Not recorded in COMPONENT.toml
+- **Test Evidence:** 1 dedicated test file(s) under tests/
+- **Next Milestone:** Tracked under `## What's next` below
 - **Primary Language & Build:** `Rust` (`Cargo.toml`)
 - **Codebase Footprint:** 13 source file(s), 4926 non-empty LOC, 1 dedicated test file(s), Unit/Inline Tests: Yes
 - **Rust Safety Guard:** Yes (`#![forbid(unsafe_code)]` present)
