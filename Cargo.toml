@@ -3,7 +3,7 @@ name = "sigmaos_dpkg"
 version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "SigmaOS dpkg component — Debian control parsing, .deb archives, status database"
+description = "`dpkg`-compatible Debian package manager core for SigmaOS — `.deb` ar"
 
 [lib]
 name = "sigmaos_dpkg"
