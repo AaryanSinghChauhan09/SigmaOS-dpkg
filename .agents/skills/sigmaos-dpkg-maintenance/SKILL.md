@@ -20,7 +20,7 @@ Use this skill whenever modifying `SigmaOS-dpkg` code, tests, manifests, or docu
 | **Language** | unknown |
 | **License** | GPL-3.0-or-later |
 | **Tier** | Tier 3 |
-| **Provides** | None declared |
+| **Provides** | "sigmaos-dpkg" |
 | **Depends on** | None declared |
 
 ## 2. Current Status
