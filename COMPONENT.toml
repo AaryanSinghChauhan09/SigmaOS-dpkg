@@ -13,4 +13,4 @@ provides = ["sigmaos-dpkg"]
 depends_on = []
 
 [maturity]
-status = "implemented"
+status = "Implemented"
