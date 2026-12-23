@@ -1,6 +1,7 @@
 [component]
 name = "SigmaOS-dpkg"
 description = "`dpkg`-compatible Debian package manager core for SigmaOS — `.deb` ar"
+license = "GPL-3.0-or-later"
 version = "0.2.0"
 maturity = "beta"
 tier = 3
