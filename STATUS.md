@@ -19,7 +19,7 @@
 
 ## 2. Connection Status (SigmaOS Fleet Interconnectivity)
 
-- **Provides:** None declared
+- **Provides:** sigmaos-dpkg
 - **Consolidation / Suite Status:** Consolidated into suite `apt` (`SigmaOS-daemon-apt`)
 - **Fleet Control Plane (`SigmaOS`):** `tools-sigmaos.sh` Present · `AGENTS.md` Present · `COMPONENTS.toml` Registered
 - **GitHub Wiki Staging (`wiki/`):** Present (WARNING: contains unreplaced `$comp` placeholder)
@@ -62,6 +62,22 @@ Architectural and reliability patterns inspired by mature open-source components
 1. Implement atomic, lockfile-guarded transactions with pre/post-transaction hooks and rollback snapshots (pacman/Nix pattern).
 2. Enforce cryptographic signature + SHA-256/BLAKE3 manifest verification across all build and install pipelines.
 3. Wire reproducible chroot/container builds and QEMU boot/install smoke tests into CI.
+
+### 4.3 Debian-Track Readiness (Debian/Mint-style stability)
+
+This component is the SigmaOS analogue of Debian `dpkg`. For Debian-like stability on installed systems:
+
+1. **Signed publish** — `.deb` packages built by `scripts/build-deb.sh` must be ingested into the `trixie-sigmaos` reprepro suite via `SigmaOS-pkgs-deb/scripts/publish-deb.sh`, signed with a maintainer-held GPG signing key (`SIGMAOS_DEB_SIGN_KEY` from CI secrets, never committed).
+2. **Repo hosting** — the suite served over HTTPS and referenced via `SIGMAOS_DEB_REPO_URL` when building the Debian live image.
+3. **Installed-system verification** — `apt install sigmaos-dpkg` on a clean trixie system; `piuparts` install/upgrade and `autopkgtest` smoke (`--help`, exit codes) green in CI.
+4. **Parity upkeep** — differential tests vs Debian `dpkg` current as Debian point releases land; bump `COMPONENT.toml` `next_milestone` when a gate flips.
+
+### 4.4 Maintenance & R&D (Debian-like stability)
+
+- Track `dpkg` upstream stable releases (Debian `stable`/point releases) and backport behavior fixes where compatible with SigmaOS identity.
+- Maintain a compatibility matrix: every `dpkg` subcommand/flag SigmaOS supports vs. Debian reference, with exit-code/stderr fidelity notes.
+- Regression watch: run the component test suite on every Debian point release in CI; record results in `wiki/Regression-matrix.md`.
+- Research: reproducible `.deb` builds (SOURCE_DATE_EPOCH, deterministic ar members, gzip -n) for bit-identical packages across rebuilds.
 
 <!-- sigmaos-whats-next:begin -->
 
