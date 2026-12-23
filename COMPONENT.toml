@@ -4,7 +4,6 @@ description = "`dpkg`-compatible Debian package manager core for SigmaOS — `.d
 language = "rust"
 license = "GPL-3.0-or-later"
 version = "0.2.0"
-maturity = "beta"
 tier = 3
 owner = "SigmaOS Team"
 purpose = "DPKG database, control file parsing, .deb archive handling, and package transaction execution"
