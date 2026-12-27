@@ -230,6 +230,17 @@ impl Pkgbuild {
     }
 }
 
+/// Backwards-compatible component handle (kept for existing callers/tests).
+#[derive(Debug, Default)]
+pub struct Component;
+
+impl Component {
+    /// Create the component handle.
+    pub fn new() -> Self {
+        Self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,16 +307,5 @@ mod tests {
             Pkgbuild::new().render(),
             Err(PkgbuildError::EmptyField(_))
         ));
-    }
-}
-
-/// Backwards-compatible component handle (kept for existing callers/tests).
-#[derive(Debug, Default)]
-pub struct Component;
-
-impl Component {
-    /// Create the component handle.
-    pub fn new() -> Self {
-        Self
     }
 }
