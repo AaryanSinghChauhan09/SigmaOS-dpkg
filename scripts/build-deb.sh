@@ -89,7 +89,7 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: dpkg-compatible Debian package manager core for SigmaOS
- dpkg-compatible Debian package manager core for SigmaOS
+ SigmaOS component: dpkg-compatible Debian package manager core for SigmaOS
 CTL
 
 PKG_DESC="$(sed -n 's/^Description: //p' "${STAGE}/DEBIAN/control" | head -1)"
