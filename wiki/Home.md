@@ -1,9 +1,35 @@
 # SigmaOS-dpkg
 
 `dpkg`-compatible Debian package manager core for SigmaOS — `.deb` ar
-archive parsing, `deb822` control parsing, the status database,
-diversions, triggers, and alternatives, plus a `sigmaos-dpkg` CLI
-covering the install/remove/purge/query surface.
+
+**Status:** Implemented · rust · GPL-3.0-or-later
+
+## Component Contract
+
+- **Provides:** `sigmaos-dpkg`
+- **Depends on:** none declared
+- **Test evidence:** `GitHub Actions CI workflow present (.github/workflows)`
+
+## Modules
+
+- `alternatives`
+- `build`
+- `control`
+- `db`
+- `deb`
+- `diversions`
+- `triggers`
+
+## Overview
+
+`dpkg`-compatible Debian package manager core for SigmaOS — `.deb` ar
+archive parsing, `deb822` control parsing, the status database, diversions,
+triggers, and alternatives, plus a `sigmaos-dpkg` CLI covering the
+install/remove/purge/query surface.
+
+- **Category:** Package Management
+- **Engine:** package_manager
+- **Language:** Rust
 
 ## What it implements
 
@@ -21,7 +47,7 @@ Library (`sigmaos_dpkg`) modules:
   `path`- and `interest`-based dispatch)
 - `alternatives` — `update-alternatives` symlink farm
   (`<admindir>/alternatives/`)
-- `build` — package description model (`Pkgbuild`)
+- `build` — PKGBUILD-style package description model (`Pkgbuild`)
 
 CLI (`sigmaos-dpkg`):
 
@@ -29,7 +55,8 @@ CLI (`sigmaos-dpkg`):
 sigmaos-dpkg install [--force] [--force-conf<keep|new|old|miss>] [--root DIR] <file.deb>...
 sigmaos-dpkg remove|purge [--root DIR] <pkg>...
 sigmaos-dpkg list
-sigmaos-dpkg info|files|md5sums|conffiles <pkg>
+sigmaos-dpkg info <pkg>
+sigmaos-dpkg files|md5sums|conffiles <pkg>
 sigmaos-dpkg divert add|remove|list|truename ...
 sigmaos-dpkg triggers
 sigmaos-dpkg alternatives install|remove|auto|manual|select|display|list ...
@@ -42,43 +69,35 @@ sigmaos-dpkg status-file
 
 ## Consumers
 
-Shared `.deb` engine for the fleet: `SigmaOS-reprepro`
-(`includedeb`/`includedsc`/`includechanges` pool ingestion) and
-`SigmaOS-dpkg-split` (`-s`/`-j` archive splitting via `DebArchive`)
-depend on the `sigmaos_dpkg` crate; the `sigmaos-dpkg-*` tool family
-(`dpkg-deb`, `dpkg-query`, `dpkg-parsechangelog`, …) builds on it.
+This crate is the shared `.deb` engine for the fleet: `SigmaOS-reprepro`
+(`includedeb`/`includedsc`/`includechanges` pool ingestion),
+`SigmaOS-dpkg-split` (`-s`/`-j` archive splitting via `DebArchive`), and
+the `sigmaos-dpkg-*` tool family (`dpkg-deb`, `dpkg-query`,
+`dpkg-parsechangelog`, …) each ship as their own `.deb`.
 
-## Verification
+## Build & Test
 
 ```sh
-cargo fmt --check && cargo clippy -- -D warnings
+cargo build
 cargo test
+cargo clippy -- -D warnings
+cargo fmt --check
 ```
 
-## For AI agents
+Tests follow AAA pattern; package state transitions are covered by
+integration fixtures under `tests/`.
 
-- Read `.agents/skills/sigmaos-dpkg-maintenance/SKILL.md` before
-  changing code, tests, manifests, or docs.
-- State files live under the dpkg admin dir; `--root` must keep every
-  path relative to it — never hardcode `/var/lib/dpkg`.
-- Keep `COMPONENT.toml` `next_milestone` and `STATUS.md` truthful.
+## Packaging
 
-## Debian-Track Readiness (Debian/Mint-style stability)
+Library + CLI crate; consumed in-tree by `SigmaOS-reprepro` and
+`SigmaOS-dpkg-split` via the `sigmaos_dpkg` crate dependency. The
+`sigmaos-dpkg-*` tool family members each ship their own `.deb` via
+their `scripts/build-deb.sh`.
 
-`sigmaos-dpkg` is the SigmaOS analogue of Debian `dpkg`. For Debian-like
-stability on installed systems:
+## What's next
 
-- [ ] Signed `.deb` publish into `trixie-sigmaos` via `SigmaOS-pkgs-deb/scripts/publish-deb.sh` (maintainer GPG key `SIGMAOS_DEB_SIGN_KEY` from CI secrets).
-- [ ] Repo served over HTTPS at `SIGMAOS_DEB_REPO_URL`; referenced when building the Debian live image.
-- [ ] Installed-system verification on clean trixie: `apt install sigmaos-dpkg`; `piuparts` install/upgrade and `autopkgtest` smoke green in CI.
-- [ ] Differential tests vs Debian `dpkg` current as point releases land; bump `COMPONENT.toml` `next_milestone` when a gate flips.
-
-## Maintenance & R&D (Debian-like stability)
-
-- Track Debian `dpkg` stable releases (Debian `stable`/point releases) and backport behavior fixes where compatible with SigmaOS identity.
-- Maintain a compatibility matrix: every `dpkg` subcommand/flag SigmaOS supports vs. Debian reference, with exit-code/stderr fidelity notes.
-- Regression watch: run the component test suite on every Debian point release in CI; record results in `wiki/Regression-matrix.md`.
-- Research: reproducible `.deb` builds (`SOURCE_DATE_EPOCH`, deterministic ar members, `gzip -n`) for bit-identical packages across rebuilds.
+- Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
+- Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
 
 ## See Also
 
@@ -86,3 +105,10 @@ stability on installed systems:
 - [SigmaOS-dpkg-trigger](https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-trigger) — trigger dispatcher
 - [SigmaOS-dpkg-split](https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-split) — `.deb` archive splitting
 - [SigmaOS-debconf](https://github.com/AaryanSinghChauhan09/SigmaOS-debconf) — debconf configuration framework
+
+## Links
+
+- [Repository](https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg)
+- [README](../README.md) · [AGENTS](../AGENTS.md) · [COMPONENT.toml](../COMPONENT.toml)
+- [SigmaOS Fleet Registry](https://github.com/AaryanSinghChauhan09/SigmaOS)
+- [SigmaOS Documentation](https://github.com/AaryanSinghChauhan09/SigmaOS/wiki)
