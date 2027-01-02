@@ -1,6 +1,7 @@
 ## SigmaOS-dpkg
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-dpkg — Development Plan
 - [dpkg_Wiki](dpkg_Wiki.md) — SigmaOS-dpkg Component Wiki
 - [Regression-matrix](Regression-matrix.md) — SigmaOS-SigmaOS-dpkg — Regression Matrix
 - [SIGMAOS-DPKG_Wiki](SIGMAOS-DPKG_Wiki.md) — SigmaOS-SigmaOS-dpkg Component Wiki
